@@ -101,6 +101,10 @@
         el.checked = (data[key] === '1' || data[key] === 'True' || data[key] === 'true');
       } else {
         el.value = data[key] || '';
+        if (key === 'quantity') {
+          var cb = form.querySelector('[data-qty-multiple="' + key + '"]');
+          if (cb) cb.checked = (el.value.trim().toLowerCase() === 'multiple');
+        }
       }
     }
     formWrap.style.display = '';

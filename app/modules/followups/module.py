@@ -21,7 +21,7 @@ FIELDS = [
     Choice("mode", "Mode of follow-up", choices=C.FOLLOWUP_MODES, required=True),
     TextArea("notes", "Discussion / update", required=True),
     Choice("rating", "Rating", choices=C.RATINGS, required=False, badge=True, help="Optional rating (A-D)"),
-    OfferStatusChoice("status", "Offer status", choices=C.OFFER_STATUSES, required=True, default="LIVE", badge=True),
+    OfferStatusChoice("status", "Offer status", choices=C.FOLLOWUP_OFFER_STATUSES, required=True, default="LIVE", badge=True),
     Date("next_followup_date", "Next follow-up on", required=True, help="Compulsory next follow-up date."),
     Ref("engineer_id", "By", module="users", form=False),
 ]
@@ -32,7 +32,9 @@ def prefill(args, user):
     o = db.q1("SELECT rating, status, next_followup_date FROM offers WHERE id=?", (args.get("offer_id"),))
     if not o:
         return {}
-    status = "LIVE" if o.get("status") in ("LIVE", "Open") else o.get("status")
+    status = o.get("status")
+    if status in ("LIVE", "Open") or status not in C.FOLLOWUP_OFFER_STATUSES:
+        status = "LIVE"
     return {"rating": o.get("rating"), "status": status, "next_followup_date": o.get("next_followup_date")}
 
 

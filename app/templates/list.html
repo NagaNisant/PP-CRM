@@ -6,6 +6,7 @@
   <h1>{{ module.plural }} <span class="count">{{ total }}</span></h1>
   <div class="actions">
     {% if can_export %}<a class="btn" href="{{ url_for(module.key ~ '.export', **args) }}">&#11015; Excel</a>{% endif %}
+    {% if module.key == 'offers' and has_role(g.user, 'admin') %}<a class="btn" href="{{ url_for('offers.upload_excel') }}">&#11014; Upload Excel</a>{% endif %}
     {% if module.key == 'offers' %}<a class="btn" href="{{ url_for('offers.edit_select') }}">&#9998; Edit Offer</a>{% endif %}
     {% if can_create %}<a class="btn primary" href="{{ url_for(module.key ~ '.new') }}">+ {{ module.new_label or 'New ' ~ module.label|lower }}</a>{% endif %}
   </div>

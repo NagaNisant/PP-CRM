@@ -1,0 +1,484 @@
+import io
+import time
+import pytest
+import openpyxl
+from werkzeug.security import check_password_hash
+from app import create_app
+from app.core import db
+from app.core.auth import hash_password
+from app.modules.offers.importer import (
+    generate_sample_excel_template,
+    import_excel_offers,
+    find_or_create_marketing_user,
+)
+
+
+@pytest.fixture
+def app(tmp_path):
+    test_db = tmp_path / "test.db"
+    test_uploads = tmp_path / "uploads"
+    app = create_app({
+        "TESTING": True,
+        "DATABASE": str(test_db),
+        "UPLOAD_DIR": str(test_uploads),
+        "SECRET_KEY": "test-secret",
+        "ENABLE_SCHEDULER": False,
+        "WTF_CSRF_ENABLED": False,
+    })
+    with app.app_context():
+        db.execute(
+            "INSERT INTO users (full_name, email, role, active, password_hash, created_at) "
+            "VALUES ('Administrator', 'admin@process-pumps.com', 'admin', 1, ?, datetime('now'))",
+            (hash_password("admin123"),)
+        )
+        db.get_db().commit()
+    return app
+
+
+@pytest.fixture
+def client(app):
+    return app.test_client()
+
+
+def _login_admin(app, client):
+    with client.session_transaction() as sess:
+        with app.app_context():
+            admin = db.q1("SELECT id FROM users WHERE role='admin'")
+            sess["uid"] = admin["id"]
+            sess["_csrf"] = "testcsrf"
+
+
+def test_generate_sample_template():
+    data = generate_sample_excel_template()
+    assert data is not None
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    ws = wb.active
+    assert ws.title == "Offers"
+    headers = [cell.value for cell in ws[1]]
+    assert "Offer" in headers
+    assert "Customer" in headers
+    assert "Person" in headers
+    assert "Offered Price" in headers
+
+
+def test_find_or_create_marketing_user(app):
+    with app.app_context():
+        uid, created, email, name = find_or_create_marketing_user("Kiran Sharma", "Gujarat")
+        assert created is True
+        assert email == "kiransharma@gmail.com"
+        assert name == "Kiran Sharma"
+
+        u = db.q1("SELECT * FROM users WHERE id=?", (uid,))
+        assert u["full_name"] == "Kiran Sharma"
+        assert u["email"] == "kiransharma@gmail.com"
+        assert u["role"] == "marketing"
+        assert check_password_hash(u["password_hash"], "12345678")
+
+        uid2, created2, email2, name2 = find_or_create_marketing_user("Kiran Sharma")
+        assert created2 is False
+        assert uid2 == uid
+        assert email2 == "kiransharma@gmail.com"
+
+
+def test_followup_offer_status_excludes_received_and_quantity_confirmation(app, client):
+    _login_admin(app, client)
+
+    # Create an offer first (including one with 'Received' status to test prefill fallback)
+    with app.app_context():
+        db.execute(
+            "INSERT INTO customers (name, address, region) VALUES ('Test Cust', 'Addr', 'Gujarat')"
+        )
+        cid = db.q1("SELECT last_insert_rowid() AS id")["id"]
+        db.execute(
+            "INSERT INTO offers (customer_id, offer_no, base_no, offer_date, region, item_type, moc, "
+            "quantity, quoted_value, currency, offer_pdf, assigned_engineer_id, rating, status, is_latest) "
+            "VALUES (?, '5001', '5001', '2026-10-01', 'Gujarat', 'Pump', 'Metallic only', 'Multiple', "
+            "100000, 'INR', 'offers/placeholder_offer.pdf', 1, 'A', 'Received', 1)",
+            (cid,)
+        )
+        oid = db.q1("SELECT last_insert_rowid() AS id")["id"]
+        db.get_db().commit()
+
+    # Check /followups/new form
+    r = client.get(f"/followups/new?offer_id={oid}")
+    assert r.status_code == 200
+    html = r.data.decode()
+    assert "Offer status" in html
+    assert "Received" not in html
+    assert "Quantity Confirmation" not in html
+    for st in ("LIVE", "Order Acquired", "Lost", "On Hold"):
+        assert st in html
+
+    # Check /followups/ filter dropdown too
+    r_list = client.get("/followups/")
+    assert r_list.status_code == 200
+    list_html = r_list.data.decode()
+    assert "Quantity Confirmation" not in list_html
+
+    # Submitting 'Received' or 'Quantity Confirmation' to /followups/new must fail validation
+    for bad_status in ("Received", "Quantity Confirmation"):
+        r_bad = client.post("/followups/new", data={
+            "_csrf": "testcsrf",
+            "offer_id": str(oid),
+            "followup_date": "2026-10-02",
+            "mode": "Phone call",
+            "notes": "Followed up",
+            "status": bad_status,
+            "next_followup_date": "2026-10-10",
+        })
+        assert r_bad.status_code == 200
+        assert b"Choose one of the listed options" in r_bad.data
+
+    # Valid status succeeds
+    r_ok = client.post("/followups/new", data={
+        "_csrf": "testcsrf",
+        "offer_id": str(oid),
+        "followup_date": "2026-10-02",
+        "mode": "Phone call",
+        "notes": "Confirmed order",
+        "status": "Order Acquired",
+        "next_followup_date": "2026-10-10",
+    })
+    assert r_ok.status_code == 302
+
+
+def test_offer_quantity_multiple_ui_and_validation(app, client):
+    _login_admin(app, client)
+
+    # /offers/new and /offers/edit-offer must render the Multiple option
+    new_html = client.get("/offers/new").data.decode()
+    assert 'data-qty-multiple="quantity"' in new_html
+    assert "Multiple" in new_html
+
+    edit_sel_html = client.get("/offers/edit-offer").data.decode()
+    assert 'data-qty-multiple="quantity"' in edit_sel_html
+
+    # Create offer with quantity = "Multiple" (case-insensitive)
+    r_create = client.post("/offers/new", data={
+        "_csrf": "testcsrf",
+        "cust_name": "Acme Pumps Ltd",
+        "cust_address": "MIDC Pune",
+        "person_name": "Suresh Rao",
+        "designation": "Purchase Manager",
+        "mobile": "9876543210",
+        "email": "suresh@acmepumps.com",
+        "offer_no": "6001",
+        "offer_date": "2026-10-01",
+        "region": "Maharashtra",
+        "item_type": "Pump",
+        "moc": "Metallic only",
+        "quantity": "multiple",
+        "quoted_value": "250000",
+        "currency": "INR",
+        "offer_pdf": (io.BytesIO(b"%PDF-1.4 dummy"), "offer6001.pdf"),
+        "status": "LIVE",
+        "rating": "A",
+    }, content_type="multipart/form-data")
+    assert r_create.status_code == 302
+
+    with app.app_context():
+        o = db.q1("SELECT * FROM offers WHERE offer_no='6001'")
+        assert o is not None
+        assert o["quantity"] == "Multiple"
+
+    # Invalid text in quantity should fail validation
+    r_bad = client.post("/offers/new", data={
+        "_csrf": "testcsrf",
+        "cust_name": "Acme Pumps Ltd",
+        "cust_address": "MIDC Pune",
+        "person_name": "Suresh Rao",
+        "designation": "Purchase Manager",
+        "mobile": "9876543210",
+        "email": "suresh@acmepumps.com",
+        "offer_no": "6002",
+        "offer_date": "2026-10-01",
+        "region": "Maharashtra",
+        "item_type": "Pump",
+        "moc": "Metallic only",
+        "quantity": "invalid_text",
+        "quoted_value": "250000",
+        "currency": "INR",
+        "offer_pdf": (io.BytesIO(b"%PDF-1.4 dummy"), "offer6002.pdf"),
+        "status": "LIVE",
+        "rating": "A",
+    }, content_type="multipart/form-data")
+    assert r_bad.status_code == 200
+    assert b"Enter a whole number or" in r_bad.data
+
+    # Offers list renders Multiple cleanly
+    list_html = client.get("/offers/").data.decode()
+    assert "6001" in list_html
+    assert "Multiple" in list_html
+
+
+def test_import_sample_excel_and_reupload_idempotent(app):
+    with app.app_context():
+        data = generate_sample_excel_template()
+        res = import_excel_offers(io.BytesIO(data), current_user_id=1)
+        assert res["ok"] is True
+        assert res["created_offers"] == 17
+        assert res["total_rows"] == 17
+
+        expected_engineers = ["Kiran Sharma", "Dinesh Kumar", "Vikas Shukla", "Sourabh Patil", "Jashwanth C"]
+        for eng in expected_engineers:
+            clean = eng.replace(" ", "").lower() + "@gmail.com"
+            u = db.q1("SELECT * FROM users WHERE lower(email)=lower(?)", (clean,))
+            assert u is not None, f"User with email {clean} should exist"
+            assert u["role"] == "marketing"
+            assert check_password_hash(u["password_hash"], "12345678")
+
+        # Offer 1040 has 'Multiple' nos and 'Technical' price
+        offer_1040 = db.q1("SELECT * FROM offers WHERE offer_no='1040'")
+        assert offer_1040 is not None
+        assert offer_1040["quantity"] == "Multiple"
+        assert offer_1040["quoted_value"] > 0
+        assert offer_1040["moc"] == "Metallic only"
+
+        # Offer 1026 has M/NM -> Both Metallic and Non-Metallic
+        offer_1026 = db.q1("SELECT * FROM offers WHERE offer_no='1026'")
+        assert offer_1026["moc"] == "Both Metallic and Non-Metallic"
+        assert offer_1026["quantity"] == "Multiple"
+
+        # Offer 1030 has NM -> Non-Metallic only, numeric quantity 3
+        offer_1030 = db.q1("SELECT * FROM offers WHERE offer_no='1030'")
+        assert offer_1030["moc"] == "Non-Metallic only"
+        assert str(offer_1030["quantity"]) == "3"
+
+        cust_count_before = db.q1("SELECT COUNT(*) AS n FROM customers")["n"]
+        contact_count_before = db.q1("SELECT COUNT(*) AS n FROM customers_contacts")["n"]
+        user_count_before = db.q1("SELECT COUNT(*) AS n FROM users")["n"]
+
+        # Re-upload exact same workbook twice via importer -> 0 errors, 0 duplicates
+        res2 = import_excel_offers(io.BytesIO(data), current_user_id=1)
+        assert res2["ok"] is True
+        assert res2["updated_offers"] == 17
+        assert res2["created_offers"] == 0
+        assert len(res2["created_users"]) == 0
+
+        res3 = import_excel_offers(io.BytesIO(data), current_user_id=1)
+        assert res3["ok"] is True
+        assert res3["updated_offers"] == 17
+        assert res3["created_offers"] == 0
+
+        assert db.q1("SELECT COUNT(*) AS n FROM offers")["n"] == 17
+        assert db.q1("SELECT COUNT(*) AS n FROM customers")["n"] == cust_count_before
+        assert db.q1("SELECT COUNT(*) AS n FROM customers_contacts")["n"] == contact_count_before
+        assert db.q1("SELECT COUNT(*) AS n FROM users")["n"] == user_count_before
+
+
+def test_different_excel_formats_and_edge_cases(app, client):
+    _login_admin(app, client)
+
+    # 1. Title rows + reordered columns + extra columns ("Corporation", "Rate") + formula errors + duplicate offer_no inside same file
+    wb = openpyxl.Workbook()
+    ws_empty = wb.active
+    ws_empty.title = "Cover"
+    ws_data = wb.create_sheet("Sales Data")
+    ws_data.append(["Process Pumps (I) Pvt Ltd - Weekly Offer Log"])
+    ws_data.append([])
+    ws_data.append(["Person", "Customer", "Offer", "Nos", "Offered Price", "Region", "Corporation", "Rate", "MOC", "Enq Received", "Offer Sent on"])
+    ws_data.append(["R. K. Verma", "Alpha Chemical Ltd", "7001", "Multiple", "Rs. 1,50,000/-", "Madhya Pradhesh", "CorpA", "100", "M/NM", "01-Oct-2026", "05-Oct-2026"])
+    ws_data.append(["r. k. verma", "Alpha Chemical Ltd", "7001", "5", "#N/A", "Madhya Pradesh", "CorpA", "100", "M", 46296, 46300])  # duplicate offer_no + Excel serial dates + case-insensitive user
+    ws_data.append(["---", None, None, None, None, None, None, None, None, None, None])  # missing everything except punctuation person
+    ws_data.append(["Meena Iyer", "Beta Industries", "7002A", "mult", "Technical", "Tamilnadu", "CorpB", "200", "NM", "10/10/2026", "09/10/2026"])  # offer_date < enquiry_date clamped
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    r1 = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(buf.getvalue()), "reordered.xlsm"),
+    }, content_type="multipart/form-data")
+    assert r1.status_code == 200
+    assert b"Import Completed Successfully" in r1.data
+
+    # Upload the exact same .xlsm again -> no error, updates cleanly
+    r1_dup = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(buf.getvalue()), "reordered.xlsm"),
+    }, content_type="multipart/form-data")
+    assert r1_dup.status_code == 200
+    assert b"Import Completed Successfully" in r1_dup.data
+
+    with app.app_context():
+        o7001 = db.q1("SELECT * FROM offers WHERE offer_no='7001'")
+        assert o7001 is not None
+        assert str(o7001["quantity"]) == "5"  # updated by second row in same sheet
+        assert o7001["moc"] == "Metallic only"
+        o7002a = db.q1("SELECT * FROM offers WHERE offer_no='7002A'")
+        assert o7002a["quantity"] == "Multiple"
+        assert o7002a["region"] == "Tamil Nadu"
+        assert o7002a["offer_date"] >= o7002a["enquiry_date"]
+        rk_users = db.q("SELECT * FROM users WHERE lower(full_name)='r. k. verma'")
+        assert len(rk_users) == 1
+        assert rk_users[0]["email"] == "rkverma@gmail.com"
+
+    # 2. CSV upload (UTF-8 BOM)
+    csv_bytes = (
+        "\ufeffOffer,Customer,Enquiry Type,Region,Enq Received,Offer Sent on,Item,Nos,Offered Price,Currency,Rating,MOC,Person,Status\n"
+        "8001,Gamma Corp,Portal,Gujarat,01-10-2026,02-10-2026,Pump+Spares,Multiple,950000,INR,A,M,Anil Desai,LIVE\n"
+        "8002,Delta Foods,Phone,Kerala,02-10-2026,03-10-2026,Spare,3,45000,INR,B,NM,Anil Desai,Lost\n"
+    ).encode("utf-8")
+    r_csv = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(csv_bytes), "offers.csv"),
+    }, content_type="multipart/form-data")
+    assert r_csv.status_code == 200
+    assert b"Import Completed Successfully" in r_csv.data
+    with app.app_context():
+        assert db.q1("SELECT quantity FROM offers WHERE offer_no='8001'")["quantity"] == "Multiple"
+        assert db.q1("SELECT status FROM offers WHERE offer_no='8002'")["status"] == "Lost"
+
+    # 3. HTML table exported as .xls
+    html_xls = (
+        "<html><body><table>"
+        "<tr><th>Offer</th><th>Customer</th><th>Region</th><th>Nos</th><th>Person</th></tr>"
+        "<tr><td>8101</td><td>Epsilon Ltd</td><td>Karnataka</td><td>Multiple</td><td>Priya Nair</td></tr>"
+        "</table></body></html>"
+    ).encode("utf-8")
+    r_html_xls = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(html_xls), "erp_export.xls"),
+    }, content_type="multipart/form-data")
+    assert r_html_xls.status_code == 200
+    assert b"Import Completed Successfully" in r_html_xls.data
+    with app.app_context():
+        assert db.q1("SELECT quantity FROM offers WHERE offer_no='8101'")["quantity"] == "Multiple"
+
+    # 4. XML SpreadsheetML .xls
+    xml_xls = (
+        '<?xml version="1.0"?>'
+        '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">'
+        '<Worksheet ss:Name="Sheet1"><Table>'
+        '<Row><Cell><Data ss:Type="String">Offer</Data></Cell><Cell><Data ss:Type="String">Customer</Data></Cell><Cell><Data ss:Type="String">Nos</Data></Cell><Cell><Data ss:Type="String">Person</Data></Cell></Row>'
+        '<Row><Cell><Data ss:Type="String">8201</Data></Cell><Cell><Data ss:Type="String">Zeta Works</Data></Cell><Cell><Data ss:Type="String">Multiple</Data></Cell><Cell><Data ss:Type="String">Rohit Sen</Data></Cell></Row>'
+        '</Table></Worksheet></Workbook>'
+    ).encode("utf-8")
+    r_xml_xls = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(xml_xls), "legacy_xml.xls"),
+    }, content_type="multipart/form-data")
+    assert r_xml_xls.status_code == 200
+    assert b"Import Completed Successfully" in r_xml_xls.data
+    with app.app_context():
+        assert db.q1("SELECT quantity FROM offers WHERE offer_no='8201'")["quantity"] == "Multiple"
+
+    # 5. Binary OLE2 .xls returns friendly error without HTTP 500
+    biff_xls = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 100
+    r_biff = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(biff_xls), "old_binary.xls"),
+    }, content_type="multipart/form-data")
+    assert r_biff.status_code == 200
+    assert b"Import Completed Successfully" not in r_biff.data
+    assert b"Legacy binary .xls format is not supported directly" in r_biff.data
+
+    # 6. Corrupted file returns friendly error without HTTP 500
+    r_bad = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(b"not an excel file at all"), "corrupt.xlsx"),
+    }, content_type="multipart/form-data")
+    assert r_bad.status_code == 200
+    assert b"Import Completed Successfully" not in r_bad.data
+    assert b"Error processing Excel file" in r_bad.data
+
+
+def test_bulk_excel_upload_and_reupload(app, client):
+    _login_admin(app, client)
+
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet("Bulk")
+    ws.append([
+        "Offer", "Customer", "Enquiry Type", "Region", "Enq Received",
+        "Offer Sent on", "Item", "Nos", "Offered Price", "Currency",
+        "Rating", "MOC", "Person", "Status", "Month"
+    ])
+    total_rows = 1500
+    engineers = [f"Engineer {i}" for i in range(1, 26)]
+    customers = [f"Bulk Customer {i} Pvt Ltd" for i in range(1, 151)]
+    regions = ["Gujarat", "Maharashtra", "Karnataka", "Tamil Nadu", "North East", "Rajasthan"]
+    for i in range(1, total_rows + 1):
+        ws.append([
+            f"B{10000 + i}",
+            customers[i % len(customers)],
+            "E-Mail" if i % 2 == 0 else "Tender",
+            regions[i % len(regions)],
+            "01-10-2026",
+            "03-10-2026",
+            "Pump" if i % 3 else "Spare",
+            "Multiple" if i % 4 == 0 else (i % 5 + 1),
+            "Technical" if i % 10 == 0 else 100000 + i * 100,
+            "INR",
+            "OA" if i % 20 == 0 else ("A" if i % 2 == 0 else "B"),
+            "M" if i % 2 == 0 else "M/NM",
+            engineers[i % len(engineers)],
+            "",
+            "2026-10",
+        ])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    payload = buf.getvalue()
+
+    t0 = time.perf_counter()
+    r1 = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(payload), "bulk_1500.xlsx"),
+    }, content_type="multipart/form-data")
+    elapsed1 = time.perf_counter() - t0
+    assert r1.status_code == 200
+    assert b"Import Completed Successfully" in r1.data
+    assert b"1500" in r1.data
+    assert elapsed1 < 15.0, f"Bulk upload took too long: {elapsed1:.2f}s"
+
+    with app.app_context():
+        assert db.q1("SELECT COUNT(*) AS n FROM offers")["n"] == total_rows
+        assert db.q1("SELECT COUNT(*) AS n FROM offers WHERE quantity='Multiple'")["n"] == total_rows // 4
+        assert db.q1("SELECT COUNT(*) AS n FROM users WHERE role='marketing'")["n"] == 25
+
+    # Re-upload entire 1,500-row workbook -> should update all 1,500 with 0 duplicates and 0 errors
+    t1 = time.perf_counter()
+    r2 = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(payload), "bulk_1500.xlsx"),
+    }, content_type="multipart/form-data")
+    elapsed2 = time.perf_counter() - t1
+    assert r2.status_code == 200
+    assert b"Import Completed Successfully" in r2.data
+    assert elapsed2 < 15.0, f"Bulk re-upload took too long: {elapsed2:.2f}s"
+
+    with app.app_context():
+        assert db.q1("SELECT COUNT(*) AS n FROM offers")["n"] == total_rows
+        assert db.q1("SELECT COUNT(*) AS n FROM users WHERE role='marketing'")["n"] == 25
+
+
+def test_web_upload_admin_and_permissions(app, client):
+    r = client.get("/offers/upload-excel")
+    assert r.status_code == 302
+
+    _login_admin(app, client)
+
+    r = client.get("/offers/upload-excel")
+    assert r.status_code == 200
+    assert b"Upload Excel Data" in r.data
+    assert b"Download Sample Template" in r.data
+
+    r_tmpl = client.get("/offers/download-template")
+    assert r_tmpl.status_code == 200
+    assert r_tmpl.mimetype == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    excel_bytes = generate_sample_excel_template()
+    r_post = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(excel_bytes), "sample.xlsx"),
+    }, content_type="multipart/form-data")
+    assert r_post.status_code == 200
+    assert b"Import Completed Successfully" in r_post.data
+
+    with client.session_transaction() as sess:
+        with app.app_context():
+            mkt = db.q1("SELECT id FROM users WHERE role='marketing' LIMIT 1")
+            sess["uid"] = mkt["id"]
+            sess["_csrf"] = "testcsrf"
+
+    r_forbidden = client.get("/offers/upload-excel")
+    assert r_forbidden.status_code == 403

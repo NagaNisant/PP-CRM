@@ -6,7 +6,7 @@ import json
 from flask import flash, jsonify, redirect, request, url_for
 from app import choices as C
 from app.core import db, roles as R
-from app.core.fields import (Bool, Choice, Computed, Date, File, Int, Money, Ref, Text)
+from app.core.fields import (Bool, Choice, Computed, Date, File, Int, Money, Quantity, Ref, Text)
 from app.core.module import Action, Module, Related, ValidationError, Widget
 from app.core.util import SQL_TODAY, next_revision, now_iso, split_offer_no, today_iso, yesterday_iso
 from app.core.widgets import rows_widget
@@ -39,7 +39,7 @@ FIELDS = [
 
     Choice("item_type", "Pump / Spare / Both", choices=C.ITEM_TYPES, required=True, section="Scope & price"),
     Choice("moc", "Metallic / Non-Metallic", choices=C.MOC, required=True),
-    Int("quantity", "Quantity", min=1, required=True),
+    Quantity("quantity", "Quantity", min=1, required=True, help="Enter a number or select Multiple."),
     Money("quoted_value", "Quoted value", required=True, min=0, summary=True),
     Choice("currency", "Currency of quote", choices=C.CURRENCIES, required=True, default="INR"),
     File("offer_pdf", "Offer (PDF)", required=True),
@@ -265,6 +265,51 @@ def routes(bp):
             return jsonify({"ok": True})
         flash("Draft discarded.", "ok")
         return redirect(url_for("offers.new"))
+
+    # ---- Upload Excel Data (Admin only) ----
+    @bp.route("/upload-excel", methods=["GET", "POST"])
+    def upload_excel():
+        if not R.is_admin(g.user):
+            from flask import abort
+            abort(403)
+        result = None
+        if request.method == "POST":
+            f = request.files.get("excel_file")
+            if not f or not f.filename:
+                flash("Please choose an Excel or CSV file (.xlsx, .xlsm, .csv) to upload.", "error")
+            elif not f.filename.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv")):
+                flash("Invalid file format. Please upload a valid .xlsx, .xlsm, .xls, or .csv file.", "error")
+            else:
+                try:
+                    from app.modules.offers.importer import import_excel_offers
+                    result = import_excel_offers(f, g.user["id"], filename=f.filename)
+                    if result.get("ok"):
+                        msg = (
+                            f"Import complete: {result['created_offers']} offer(s) created, "
+                            f"{result['updated_offers']} offer(s) updated, "
+                            f"{len(result['created_users'])} new marketing engineer(s) registered."
+                        )
+                        flash(msg, "ok")
+                    else:
+                        flash(f"Error processing Excel file: {result.get('error')}", "error")
+                except Exception as e:
+                    flash(f"Failed to process file: {str(e)}", "error")
+        return render_template("upload_excel.html", module=module, result=result)
+
+    @bp.route("/download-template")
+    def download_template():
+        if not R.is_admin(g.user):
+            from flask import abort
+            abort(403)
+        from flask import Response
+        from app.modules.offers.importer import generate_sample_excel_template
+        data = generate_sample_excel_template()
+        return Response(
+            data,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="offers_sample_template.xlsx"'}
+        )
+
 
 
 # ---------------------------------------------------------------- widgets

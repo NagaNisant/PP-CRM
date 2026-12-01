@@ -89,6 +89,30 @@
     });
   }
 
+  // Quantity field: "Multiple" checkbox toggle
+  document.querySelectorAll('[data-qty-multiple]').forEach(function (cb) {
+    var targetId = cb.getAttribute('data-qty-multiple');
+    var inp = document.getElementById(targetId) || document.querySelector('[name="' + targetId + '"]');
+    if (!inp) return;
+    cb.addEventListener('change', function () {
+      if (cb.checked) {
+        if (inp.value.trim().toLowerCase() !== 'multiple') {
+          inp.dataset.prevQty = inp.value;
+        }
+        inp.value = 'Multiple';
+      } else {
+        if (inp.value.trim().toLowerCase() === 'multiple') {
+          inp.value = inp.dataset.prevQty || '';
+        }
+        inp.focus();
+      }
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    inp.addEventListener('input', function () {
+      cb.checked = (inp.value.trim().toLowerCase() === 'multiple');
+    });
+  });
+
   // Automatic Draft Saving for New Offers
   var draftBar = document.getElementById('draft-bar');
   var offerForm = draftBar ? draftBar.closest('main').querySelector('form') : null;

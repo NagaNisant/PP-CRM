@@ -115,6 +115,45 @@ class Int(Field):
         return "" if value is None else str(value)
 
 
+class Quantity(Field):
+    kind = "quantity"
+    sql_type = "TEXT"
+
+    def __init__(self, *a, min=1, max=None, **kw):
+        super().__init__(*a, **kw)
+        self.min, self.max = min, max
+
+    def clean(self, raw):
+        if raw in (None, ""):
+            return None
+        s = str(raw).strip()
+        if s.lower() == "multiple":
+            return "Multiple"
+        try:
+            v = int(float(s.replace(",", "")))
+        except ValueError:
+            raise FieldError("Enter a whole number or 'Multiple'")
+        if self.min is not None and v < self.min:
+            raise FieldError("Must be at least %s or 'Multiple'" % self.min)
+        if self.max is not None and v > self.max:
+            raise FieldError("Must be at most %s" % self.max)
+        return v
+
+    def to_form(self, value):
+        if value in (None, ""):
+            return ""
+        if str(value).strip().lower() == "multiple":
+            return "Multiple"
+        return str(value)
+
+    def display(self, value):
+        if value in (None, ""):
+            return ""
+        if str(value).strip().lower() == "multiple":
+            return "Multiple"
+        return str(value)
+
+
 class Money(Field):
     kind = "money"
     sql_type = "REAL"

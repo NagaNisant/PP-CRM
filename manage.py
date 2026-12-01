@@ -5,6 +5,7 @@ manage.py - command line helpers.
   python manage.py create-user EMAIL "Name" ROLE [PASSWORD]
   python manage.py send-digests [--force]      send the daily activity e-mails now (use with cron at 07:00)
   python manage.py import-payments FILE.xlsx   load the legacy 'Payment Details' workbook
+  python manage.py import-offers FILE.xlsx     load/update offers from Excel workbook
 """
 import getpass
 import sys
@@ -49,6 +50,11 @@ def main(argv):
         from app.tools.import_payments import run
         with app.app_context():
             run(argv[2])
+    elif cmd == "import-offers":
+        from app.modules.offers.importer import import_excel_offers
+        with app.app_context():
+            res = import_excel_offers(argv[2], 1)
+            print("Import completed:", res)
     else:
         print(__doc__)
 

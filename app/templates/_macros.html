@@ -5,7 +5,7 @@
     {%- if row[f.name] -%}<a href="{{ url_for(module.key ~ '.file', id=row.id, fname=f.name) }}" target="_blank">&#128206; View</a>{%- endif -%}
   {%- elif f.badge -%}
     {%- set v = module.display(f, row) -%}{%- if v -%}<span class="badge b-{{ v|slug }}">{{ v }}</span>{%- endif -%}
-  {%- elif f.kind in ('money', 'int') -%}<span class="num">{{ module.display(f, row) }}</span>
+  {%- elif f.kind in ('money', 'int', 'quantity') -%}<span class="num">{{ module.display(f, row) }}</span>
   {%- elif f.kind == 'textarea' -%}<span class="clip">{{ module.display(f, row) }}</span>
   {%- else -%}{{ module.display(f, row) }}
   {%- endif -%}
@@ -44,6 +44,13 @@
       <input type="date" id="{{ n }}" name="{{ n }}" value="{{ value or '' }}">
     {%- elif f.kind in ('int', 'money') -%}
       <input type="number" id="{{ n }}" name="{{ n }}" value="{{ value or '' }}" step="{{ '1' if f.kind == 'int' else '0.01' }}" {% if f.min is not none %}min="{{ f.min }}"{% endif %} placeholder="{{ f.placeholder }}">
+    {%- elif f.kind == 'quantity' -%}
+      <div class="qty-wrap" style="display:flex; gap:8px; align-items:center;">
+        <input type="text" id="{{ n }}" name="{{ n }}" value="{{ value or '' }}" placeholder="{{ f.placeholder or 'Number or Multiple' }}" style="flex:1;">
+        <label class="check" style="white-space:nowrap; margin:0; cursor:pointer;">
+          <input type="checkbox" data-qty-multiple="{{ n }}" {% if (value or '')|string|trim|lower == 'multiple' %}checked{% endif %}> Multiple
+        </label>
+      </div>
     {%- elif f.kind == 'file' -%}
       <input type="file" id="{{ n }}" name="{{ n }}" accept="{{ f.accept|join(',') }}">
       {% if file_value %}<div class="hint">Current: <a target="_blank" href="{{ url_for(module.key ~ '.file', id=parent_id, ckey=ckey, cid=row_id, fname=f.name) if ckey else url_for(module.key ~ '.file', id=parent_id, fname=f.name) }}">{{ file_value.split('_',1)[-1] }}</a> (choose a file to replace)</div>{% endif %}
