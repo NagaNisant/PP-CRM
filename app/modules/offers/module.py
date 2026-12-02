@@ -272,6 +272,7 @@ def routes(bp):
         if not R.is_admin(g.user):
             from flask import abort
             abort(403)
+        from app.modules.offers.importer import import_excel_offers, list_excel_uploads
         result = None
         if request.method == "POST":
             f = request.files.get("excel_file")
@@ -281,7 +282,6 @@ def routes(bp):
                 flash("Invalid file format. Please upload a valid .xlsx, .xlsm, .xls, or .csv file.", "error")
             else:
                 try:
-                    from app.modules.offers.importer import import_excel_offers
                     result = import_excel_offers(f, g.user["id"], filename=f.filename)
                     if result.get("ok"):
                         msg = (
@@ -294,7 +294,52 @@ def routes(bp):
                         flash(f"Error processing Excel file: {result.get('error')}", "error")
                 except Exception as e:
                     flash(f"Failed to process file: {str(e)}", "error")
-        return render_template("upload_excel.html", module=module, result=result)
+        uploaded_sheets = list_excel_uploads()
+        return render_template("upload_excel.html", module=module, result=result, uploaded_sheets=uploaded_sheets)
+
+    @bp.route("/upload-excel/<int:upload_id>/open")
+    def open_uploaded_excel(upload_id):
+        if not R.is_admin(g.user):
+            from flask import abort
+            abort(403)
+        from flask import abort, send_file
+        from app.core import uploads
+        from app.modules.offers.importer import get_excel_upload
+        row = get_excel_upload(upload_id)
+        if not row:
+            abort(404)
+        path = uploads.abs_path(row["stored_path"])
+        if not path.exists():
+            abort(404)
+        ext = path.suffix.lower()
+        mime_map = {
+            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+            ".xls": "application/vnd.ms-excel",
+            ".csv": "text/csv",
+        }
+        return send_file(
+            path,
+            mimetype=mime_map.get(ext, "application/octet-stream"),
+            download_name=row["filename"],
+            as_attachment=False,
+        )
+
+    @bp.route("/upload-excel/<int:upload_id>/delete", methods=["POST"])
+    def delete_uploaded_excel(upload_id):
+        if not R.is_admin(g.user):
+            from flask import abort
+            abort(403)
+        from app.modules.offers.importer import delete_excel_upload
+        res = delete_excel_upload(upload_id)
+        if not res:
+            flash("Uploaded Excel sheet not found.", "error")
+        else:
+            flash(
+                f"Removed '{res['filename']}' and deleted {res['deleted_offers']} offer(s) from the CRM and dashboard.",
+                "ok",
+            )
+        return redirect(url_for("offers.upload_excel"))
 
     @bp.route("/download-template")
     def download_template():

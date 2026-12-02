@@ -131,6 +131,53 @@
   </div>
 </div>
 
+<div class="card" style="margin-top:1.5rem;">
+  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Uploaded Excel Sheets <span class="count">{{ uploaded_sheets|length if uploaded_sheets else 0 }}</span></h2>
+    <span class="muted" style="font-size:0.85rem;">Click a sheet name to open it, or click &times; to remove the sheet and its data from the CRM &amp; dashboard.</span>
+  </div>
+  {% if uploaded_sheets %}
+  <div class="table-wrap">
+    <table class="grid">
+      <thead>
+        <tr>
+          <th>Excel Sheet</th>
+          <th>Uploaded On</th>
+          <th>Uploaded By</th>
+          <th class="num">Rows</th>
+          <th class="num">Active Offers</th>
+          <th style="width:60px; text-align:center;">Remove</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in uploaded_sheets %}
+        <tr>
+          <td>
+            <a href="{{ url_for('offers.open_uploaded_excel', upload_id=s.id) }}" target="_blank" title="Click to open {{ s.filename }}" style="font-weight:600; display:inline-flex; align-items:center; gap:6px;">
+              <span>&#128202;</span>
+              <span>{{ s.filename }}</span>
+            </a>
+          </td>
+          <td>{{ s.uploaded_at }}</td>
+          <td>{{ s.uploaded_by_name }}</td>
+          <td class="num">{{ s.total_rows }}</td>
+          <td class="num">{{ s.active_offers }}</td>
+          <td style="text-align:center;">
+            <form method="post" action="{{ url_for('offers.delete_uploaded_excel', upload_id=s.id) }}" data-confirm="Remove '{{ s.filename }}' and delete all {{ s.active_offers }} offer(s) from the CRM and dashboard?" style="margin:0; display:inline;">
+              <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+              <button type="submit" class="btn small danger" title="Delete sheet and remove its data from dashboard" aria-label="Delete {{ s.filename }}" style="font-weight:700; line-height:1; padding:4px 9px;">&times;</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted" style="margin:0;">No Excel sheets have been uploaded yet.</p>
+  {% endif %}
+</div>
+
 <script>
 function updateFileLabel(input) {
   var label = document.getElementById('file_label');

@@ -20,6 +20,20 @@ CREATE TABLE IF NOT EXISTS offer_drafts (
     user_id INTEGER NOT NULL UNIQUE,
     data TEXT NOT NULL,
     updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS excel_uploads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename TEXT NOT NULL,
+    stored_path TEXT NOT NULL,
+    uploaded_by INTEGER,
+    uploaded_at TEXT NOT NULL,
+    total_rows INTEGER DEFAULT 0,
+    created_offers INTEGER DEFAULT 0,
+    updated_offers INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS excel_upload_offers (
+    upload_id INTEGER NOT NULL,
+    offer_id INTEGER NOT NULL,
+    PRIMARY KEY (upload_id, offer_id));
+CREATE INDEX IF NOT EXISTS idx_excel_upload_offers_offer ON excel_upload_offers(offer_id);
 """
 
 

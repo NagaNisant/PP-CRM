@@ -11,6 +11,7 @@ import csv
 import io
 import random
 import re
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
@@ -18,9 +19,10 @@ from pathlib import Path
 
 import openpyxl
 from flask import current_app
+from werkzeug.utils import secure_filename
 
 from app import choices as C
-from app.core import db
+from app.core import db, uploads
 from app.core.auth import hash_password
 from app.core.util import now_iso, parse_date, split_offer_no, today_iso
 
@@ -461,7 +463,7 @@ def _parse_spreadsheetml_rows(raw_bytes):
 def _read_tabular_rows(file_or_path, filename=None):
     """
     Yield rows from .xlsx, .xlsm, .csv, HTML-table .xls, or XML SpreadsheetML .xls.
-    Returns (rows_generator, close_fn) or raises ValueError with a user-friendly message.
+    Returns (rows_generator, close_fn, raw_bytes, resolved_filename) or raises ValueError.
     """
     if hasattr(file_or_path, "read"):
         if hasattr(file_or_path, "seek"):
@@ -470,11 +472,13 @@ def _read_tabular_rows(file_or_path, filename=None):
             except Exception:
                 pass
         raw_bytes = file_or_path.read()
-        fname = (filename or getattr(file_or_path, "filename", "") or "").lower()
+        orig_name = filename or getattr(file_or_path, "filename", "") or "upload.xlsx"
+        fname = orig_name.lower()
     else:
         p = Path(str(file_or_path))
         raw_bytes = p.read_bytes()
-        fname = (filename or p.name).lower()
+        orig_name = filename or p.name
+        fname = orig_name.lower()
 
     if not raw_bytes:
         raise ValueError("Uploaded file is empty.")
@@ -496,7 +500,7 @@ def _read_tabular_rows(file_or_path, filename=None):
                         yield head
                         for r in tail:
                             yield r
-                    return _chain_rows(), wb.close
+                    return _chain_rows(), wb.close, raw_bytes, orig_name
         wb.close()
         raise ValueError("Workbook contains no data.")
 
@@ -512,7 +516,7 @@ def _read_tabular_rows(file_or_path, filename=None):
     # 3. XML SpreadsheetML (.xls) - check before HTML because SpreadsheetML contains <Table>
     if head_lower.startswith(b"<?xml") or b"<workbook" in head_lower:
         try:
-            return iter(_parse_spreadsheetml_rows(raw_bytes)), (lambda: None)
+            return iter(_parse_spreadsheetml_rows(raw_bytes)), (lambda: None), raw_bytes, orig_name
         except ET.ParseError as exc:
             raise ValueError(f"Invalid XML spreadsheet file: {exc}")
 
@@ -521,7 +525,7 @@ def _read_tabular_rows(file_or_path, filename=None):
         text = raw_bytes.decode("utf-8-sig", errors="replace")
         parser = _HTMLTableParser()
         parser.feed(text)
-        return iter(parser.rows), (lambda: None)
+        return iter(parser.rows), (lambda: None), raw_bytes, orig_name
 
     # 5. CSV (or .csv extension)
     if fname.endswith(".csv") or b"," in raw_bytes[:2048]:
@@ -534,7 +538,7 @@ def _read_tabular_rows(file_or_path, filename=None):
         else:
             text = raw_bytes.decode("utf-8", errors="replace")
         reader = csv.reader(io.StringIO(text))
-        return reader, (lambda: None)
+        return reader, (lambda: None), raw_bytes, orig_name
 
     raise ValueError("Unsupported or corrupted Excel file. Please upload a valid .xlsx, .xlsm, or .csv file.")
 
@@ -570,14 +574,93 @@ def _resolve_customer_cached(cust_name, cust_address, region, current_user_id, c
     return cid, contact_id
 
 
-def import_excel_offers(file_or_path, current_user_id=1, filename=None):
+def _save_uploaded_excel_bytes(raw_bytes, orig_filename):
+    """Store the uploaded Excel/CSV file under UPLOAD_DIR/excel_uploads/ and return relative path."""
+    folder = Path(current_app.config["UPLOAD_DIR"]) / "excel_uploads"
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = secure_filename(orig_filename or "") or "upload.xlsx"
+    stored_name = f"{uuid.uuid4().hex[:10]}_{safe}"
+    (folder / stored_name).write_bytes(raw_bytes)
+    return f"excel_uploads/{stored_name}"
+
+
+def list_excel_uploads():
+    """Return uploaded Excel sheets newest-first with uploader name and active linked offer count."""
+    return db.q(
+        "SELECT e.id, e.filename, e.stored_path, e.uploaded_by, e.uploaded_at, "
+        "e.total_rows, e.created_offers, e.updated_offers, "
+        "COALESCE(u.full_name, 'Admin') AS uploaded_by_name, "
+        "(SELECT COUNT(*) FROM excel_upload_offers eo "
+        " JOIN offers o ON o.id = eo.offer_id WHERE eo.upload_id = e.id) AS active_offers "
+        "FROM excel_uploads e "
+        "LEFT JOIN users u ON u.id = e.uploaded_by "
+        "ORDER BY e.id DESC"
+    )
+
+
+def get_excel_upload(upload_id):
+    return db.q1("SELECT * FROM excel_uploads WHERE id = ?", (upload_id,))
+
+
+def delete_excel_upload(upload_id):
+    """
+    Delete an uploaded Excel sheet record, its stored file, and all offers imported from it
+    so that its data is completely removed from the CRM and dashboard.
+    Returns dict(filename, deleted_offers) or None if not found.
+    """
+    row = get_excel_upload(upload_id)
+    if not row:
+        return None
+
+    offer_rows = db.q("SELECT offer_id FROM excel_upload_offers WHERE upload_id = ?", (upload_id,))
+    offer_ids = [r["offer_id"] for r in offer_rows]
+
+    affected_bases = set()
+    deleted_offers = 0
+
+    for i in range(0, len(offer_ids), 500):
+        chunk = offer_ids[i:i + 500]
+        ph = ",".join("?" * len(chunk))
+        for r in db.q(f"SELECT id, base_no FROM offers WHERE id IN ({ph})", chunk):
+            if r.get("base_no"):
+                affected_bases.add(r["base_no"])
+        db.execute(f"DELETE FROM followups WHERE offer_id IN ({ph})", chunk)
+        db.execute(f"DELETE FROM comments WHERE entity='offers' AND entity_id IN ({ph})", chunk)
+        cur = db.execute(f"DELETE FROM offers WHERE id IN ({ph})", chunk)
+        deleted_offers += cur.rowcount or 0
+        db.execute(f"DELETE FROM excel_upload_offers WHERE offer_id IN ({ph})", chunk)
+
+    # Restore is_latest=1 on the newest remaining revision for any affected base_no
+    for base_no in affected_bases:
+        has_latest = db.q1("SELECT id FROM offers WHERE base_no=? AND is_latest=1 LIMIT 1", (base_no,))
+        if not has_latest:
+            newest = db.q1("SELECT id FROM offers WHERE base_no=? ORDER BY id DESC LIMIT 1", (base_no,))
+            if newest:
+                db.execute("UPDATE offers SET is_latest=1 WHERE id=?", (newest["id"],))
+
+    db.execute("DELETE FROM excel_upload_offers WHERE upload_id = ?", (upload_id,))
+    db.execute("DELETE FROM excel_uploads WHERE id = ?", (upload_id,))
+    db.get_db().commit()
+
+    # Remove stored file from disk if present
+    try:
+        p = uploads.abs_path(row["stored_path"])
+        if p.exists():
+            p.unlink()
+    except Exception:
+        pass
+
+    return {"filename": row["filename"], "deleted_offers": deleted_offers}
+
+
+def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_upload=True):
     """
     Imports or updates offers from an Excel / CSV file.
     Returns a dict with statistics and details of the operation.
     """
     close_fn = lambda: None
     try:
-        raw_rows, close_fn = _read_tabular_rows(file_or_path, filename=filename)
+        raw_rows, close_fn, raw_bytes, orig_name = _read_tabular_rows(file_or_path, filename=filename)
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     except Exception as e:
@@ -636,6 +719,7 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None):
             "skipped_rows": 0,
             "errors": [],
         }
+        touched_offer_ids = []
 
         auto_seq = 1
         for row_idx, row in enumerate(rows_iter, start=2):
@@ -746,6 +830,7 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None):
                     )
                 )
                 existing["enquiry_no"] = enquiry_no
+                touched_offer_ids.append(existing["id"])
                 stats["updated_offers"] += 1
             else:
                 enquiry_no = str(raw_enq_no).strip() if raw_enq_no else f"RFQ-{random.randint(1000, 9999)}"
@@ -771,9 +856,26 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None):
                     "enquiry_no": enquiry_no,
                     "next_followup_date": next_followup,
                 }
+                touched_offer_ids.append(new_id)
                 stats["created_offers"] += 1
 
             stats["total_rows"] += 1
+
+        if record_upload and stats["total_rows"] > 0:
+            stored_rel = _save_uploaded_excel_bytes(raw_bytes, orig_name)
+            ucur = db.execute(
+                "INSERT INTO excel_uploads (filename, stored_path, uploaded_by, uploaded_at, total_rows, created_offers, updated_offers) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (orig_name, stored_rel, current_user_id, now_iso(),
+                 stats["total_rows"], stats["created_offers"], stats["updated_offers"])
+            )
+            upload_id = ucur.lastrowid
+            unique_oids = list(dict.fromkeys(touched_offer_ids))
+            db.get_db().executemany(
+                "INSERT OR IGNORE INTO excel_upload_offers (upload_id, offer_id) VALUES (?, ?)",
+                [(upload_id, oid) for oid in unique_oids]
+            )
+            stats["upload_id"] = upload_id
 
         db.get_db().commit()
         stats["customers_count"] = len(stats["customers_touched"])

@@ -449,6 +449,97 @@ def test_bulk_excel_upload_and_reupload(app, client):
     with app.app_context():
         assert db.q1("SELECT COUNT(*) AS n FROM offers")["n"] == total_rows
         assert db.q1("SELECT COUNT(*) AS n FROM users WHERE role='marketing'")["n"] == 25
+        up = db.q1("SELECT id FROM excel_uploads ORDER BY id DESC LIMIT 1")
+
+    # Deleting bulk 1,500-row upload works cleanly without hitting SQLite variable limits
+    r_del = client.post(f"/offers/upload-excel/{up['id']}/delete", data={"_csrf": "testcsrf"}, follow_redirects=True)
+    assert r_del.status_code == 200
+    with app.app_context():
+        assert db.q1("SELECT COUNT(*) AS n FROM offers")["n"] == 0
+
+
+def test_uploaded_excel_list_open_and_delete_removes_dashboard_data(app, client):
+    _login_admin(app, client)
+
+    # Create one manual offer (Rating A) that should remain untouched when Excel sheet is deleted
+    with app.app_context():
+        db.execute("INSERT INTO customers (name, address, region) VALUES ('Manual Cust', 'Pune', 'Maharashtra')")
+        cid = db.q1("SELECT last_insert_rowid() AS id")["id"]
+        db.execute(
+            "INSERT INTO offers (customer_id, offer_no, base_no, offer_date, region, item_type, moc, "
+            "quantity, quoted_value, currency, offer_pdf, assigned_engineer_id, rating, status, is_latest) "
+            "VALUES (?, '9001', '9001', '2026-10-01', 'Maharashtra', 'Pump', 'Metallic only', '2', "
+            "50000, 'INR', 'offers/placeholder_offer.pdf', 1, 'A', 'LIVE', 1)",
+            (cid,)
+        )
+        db.get_db().commit()
+
+    # Upload an Excel sheet with 2 offers (Rating A + Rating B)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Offer", "Customer", "Region", "Nos", "Offered Price", "Rating", "Person"])
+    ws.append(["9101", "Excel Cust One", "Gujarat", "Multiple", 200000, "A", "Neha Kulkarni"])
+    ws.append(["9102", "Excel Cust Two", "Karnataka", "3", 300000, "B", "Neha Kulkarni"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    raw_xlsx = buf.getvalue()
+
+    r_up = client.post("/offers/upload-excel", data={
+        "_csrf": "testcsrf",
+        "excel_file": (io.BytesIO(raw_xlsx), "october_batch.xlsx"),
+    }, content_type="multipart/form-data")
+    assert r_up.status_code == 200
+    html = r_up.data.decode()
+    assert "Uploaded Excel Sheets" in html
+    assert "october_batch.xlsx" in html
+
+    # Dashboard now includes offers 9101 (A) and 9102 (B)
+    dash_before = client.get("/analytics/offers?rating=A").data.decode()
+    assert "9101" in dash_before
+    assert "9001" in dash_before
+    dash_b_before = client.get("/analytics/offers?rating=B").data.decode()
+    assert "9102" in dash_b_before
+
+    with app.app_context():
+        up = db.q1("SELECT * FROM excel_uploads WHERE filename='october_batch.xlsx'")
+        assert up is not None
+        upload_id = up["id"]
+
+    # Clicking the Excel sheet opens/returns the exact uploaded Excel file
+    r_open = client.get(f"/offers/upload-excel/{upload_id}/open")
+    assert r_open.status_code == 200
+    assert r_open.data == raw_xlsx
+    assert "october_batch.xlsx" in r_open.headers.get("Content-Disposition", "")
+
+    # Non-admin cannot open or delete uploaded sheets
+    with client.session_transaction() as sess:
+        with app.app_context():
+            mkt = db.q1("SELECT id FROM users WHERE role='marketing' LIMIT 1")
+            sess["uid"] = mkt["id"]
+    assert client.get(f"/offers/upload-excel/{upload_id}/open").status_code == 403
+    assert client.post(f"/offers/upload-excel/{upload_id}/delete", data={"_csrf": "testcsrf"}).status_code == 403
+
+    # Log back in as admin and click the cross (delete) button
+    _login_admin(app, client)
+    r_del = client.post(f"/offers/upload-excel/{upload_id}/delete", data={"_csrf": "testcsrf"}, follow_redirects=True)
+    assert r_del.status_code == 200
+    del_html = r_del.data.decode()
+    assert "Removed &#39;october_batch.xlsx&#39;" in del_html or "Removed 'october_batch.xlsx'" in del_html
+
+    # Opening deleted sheet now returns 404, and sheet is gone from DB & UI
+    assert client.get(f"/offers/upload-excel/{upload_id}/open").status_code == 404
+    with app.app_context():
+        assert db.q1("SELECT * FROM excel_uploads WHERE id=?", (upload_id,)) is None
+        assert db.q1("SELECT * FROM offers WHERE offer_no='9101'") is None
+        assert db.q1("SELECT * FROM offers WHERE offer_no='9102'") is None
+        assert db.q1("SELECT * FROM offers WHERE offer_no='9001'") is not None
+
+    # Dashboard no longer contains the deleted sheet's data, while manual offer 9001 remains
+    dash_after_a = client.get("/analytics/offers?rating=A").data.decode()
+    assert "9101" not in dash_after_a
+    assert "9001" in dash_after_a
+    dash_after_b = client.get("/analytics/offers?rating=B").data.decode()
+    assert "9102" not in dash_after_b
 
 
 def test_web_upload_admin_and_permissions(app, client):
