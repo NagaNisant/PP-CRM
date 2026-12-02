@@ -31,3 +31,6 @@ instance/*.sqlite
 instance/*.sqlite3
 instance/uploads/
 instance/outbox/
+# SQLite backups and temporary files
+instance/*.bak
+instance/*.db-*
