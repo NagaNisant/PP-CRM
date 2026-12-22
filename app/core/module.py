@@ -12,6 +12,25 @@ from .fields import Field, Ref, Computed, File
 from .util import now_iso
 
 
+def _clear_dummy_on_change(table, row_id, vals, field_names):
+    """When a record has a dummy_fields marker, drop any field whose value the
+    user just changed, so edited values stop showing as purple dummy data.
+    Mutates `vals`, adding an updated dummy_fields only when something changed."""
+    if "dummy_fields" not in field_names or "dummy_fields" in vals:
+        return
+    old = db.q1('SELECT * FROM "%s" WHERE id=?' % table, (row_id,))
+    if not old:
+        return
+    marked = [x for x in (old.get("dummy_fields") or "").split(",") if x]
+    if not marked:
+        return
+    norm = lambda v: "" if v is None else str(v)
+    changed = {k for k, v in vals.items() if norm(old.get(k)) != norm(v)}
+    remaining = [x for x in marked if x not in changed]
+    if len(remaining) != len(marked):
+        vals["dummy_fields"] = ",".join(remaining)
+
+
 class ValidationError(Exception):
     """Raise from hooks. errors = {field_name or '__all__': message}"""
     def __init__(self, errors):
@@ -254,6 +273,7 @@ class Module:
 
     def update(self, id, data, user_id=None):
         vals = self._values(data)
+        _clear_dummy_on_change(self.table, id, vals, {f.name for f in self.stored_fields})
         vals.update(updated_at=now_iso(), updated_by=user_id)
         sets = ", ".join('"%s"=?' % c for c in vals)
         db.execute('UPDATE "%s" SET %s WHERE id=?' % (self.table, sets), list(vals.values()) + [id])
@@ -284,6 +304,7 @@ class Module:
     def child_update(self, child, row_id, data):
         vals = {f.name: data.get(f.name) for f in child.fields if f.stored and f.name in data}
         if vals:
+            _clear_dummy_on_change(child.table, row_id, vals, {f.name for f in child.fields})
             sets = ", ".join('"%s"=?' % c for c in vals)
             db.execute('UPDATE "%s" SET %s WHERE id=?' % (child.table, sets), list(vals.values()) + [row_id])
 

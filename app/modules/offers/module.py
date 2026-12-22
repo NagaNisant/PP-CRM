@@ -54,6 +54,10 @@ FIELDS = [
     Computed("month", "Month", sql="strftime('%Y-%m', t.offer_date)", list=False),
     Computed("followup_count", "Follow-ups", sql="(SELECT COUNT(*) FROM followups f WHERE f.offer_id = t.id)", value="int", list=False),
     Computed("last_followup", "Last follow-up", sql="(SELECT MAX(f.followup_date) FROM followups f WHERE f.offer_id = t.id)", value="date", list=False),
+
+    # Comma-separated list of field names that were auto-filled with dummy values
+    # on Excel import. Rendered in purple until the user edits that field.
+    Text("dummy_fields", form=False, list=False, hidden=True),
 ]
 
 

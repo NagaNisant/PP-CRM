@@ -85,6 +85,7 @@ FIELDS = [
     TextArea("address", "Address", required=True),
     Choice("region", "Region", choices=C.REGIONS),
     Computed("offer_count", "Offers", sql="(SELECT COUNT(*) FROM offers o WHERE o.customer_id = t.id)", value="int", list=True),
+    Text("dummy_fields", form=False, list=False, hidden=True),   # auto-filled fields, shown purple
 ]
 
 CONTACTS = Child("contacts", "Contact persons", [
@@ -93,6 +94,7 @@ CONTACTS = Child("contacts", "Contact persons", [
     Phone("mobile", "Mobile", required=True),
     Phone("landline", "Landline"),
     Email("email", "E-mail", required=True),
+    Text("dummy_fields", form=False, list=False, hidden=True),   # auto-filled fields, shown purple
 ], min_rows=1, add_label="Add contact person")
 
 

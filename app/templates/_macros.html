@@ -1,6 +1,8 @@
 {# Shared rendering macros: value display + form inputs.  Change how a field type looks HERE only. #}
 
 {% macro cell(module, f, row) -%}
+  {%- set _dummy = f.name in (row['dummy_fields'] or '').split(',') -%}
+  {%- if _dummy %}<span class="dummy" title="Auto-filled dummy value — edit to confirm">{% endif -%}
   {%- if f.kind == 'file' -%}
     {%- if row[f.name] -%}<a href="{{ url_for(module.key ~ '.file', id=row.id, fname=f.name) }}" target="_blank">&#128206; View</a>{%- endif -%}
   {%- elif f.badge -%}
@@ -9,6 +11,7 @@
   {%- elif f.kind == 'textarea' -%}<span class="clip">{{ module.display(f, row) }}</span>
   {%- else -%}{{ module.display(f, row) }}
   {%- endif -%}
+  {%- if _dummy %}</span>{% endif -%}
 {%- endmacro %}
 
 {% macro suggest_attrs(f) -%}

@@ -30,9 +30,13 @@
 
   {% for cc in children %}
   <h3>{{ cc.c.label }}</h3>
-  <div class="table-wrap"><table class="grid small"><thead><tr>{% for f in cc.c.fields %}<th>{{ f.label }}</th>{% endfor %}</tr></thead><tbody>
-    {% for r in cc.rows %}<tr>{% for f in cc.c.fields %}<td>{% if f.kind == 'file' %}{% if r[f.name] %}<a target="_blank" href="{{ url_for(module.key ~ '.file', id=row.id, ckey=cc.c.key, cid=r.id, fname=f.name) }}">&#128206; View</a>{% endif %}{% else %}{{ f.display(r[f.name]) }}{% endif %}</td>{% endfor %}</tr>
-    {% else %}<tr><td colspan="{{ cc.c.fields|length }}" class="empty">None</td></tr>{% endfor %}
+  {% set cfields = cc.c.fields | rejectattr('hidden') | list %}
+  <div class="table-wrap"><table class="grid small"><thead><tr>{% for f in cfields %}<th>{{ f.label }}</th>{% endfor %}</tr></thead><tbody>
+    {% for r in cc.rows %}<tr>{% for f in cfields %}
+      {% set cdummy = f.name in (r['dummy_fields'] or '').split(',') %}
+      <td>{% if f.kind == 'file' %}{% if r[f.name] %}<a target="_blank" href="{{ url_for(module.key ~ '.file', id=row.id, ckey=cc.c.key, cid=r.id, fname=f.name) }}">&#128206; View</a>{% endif %}{% elif cdummy %}<span class="dummy" title="Auto-filled dummy value — edit to confirm">{{ f.display(r[f.name]) }}</span>{% else %}{{ f.display(r[f.name]) }}{% endif %}</td>
+    {% endfor %}</tr>
+    {% else %}<tr><td colspan="{{ cfields|length }}" class="empty">None</td></tr>{% endfor %}
   </tbody></table></div>
   {% endfor %}
 </div>

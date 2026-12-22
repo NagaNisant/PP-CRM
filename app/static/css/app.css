@@ -1,6 +1,6 @@
 /* app.css - the only stylesheet. Colours are CSS variables: change the theme here. */
 :root{--navy:#1f3a5f;--navy2:#2c4f7c;--bg:#f3f5f9;--card:#fff;--line:#d9dfe8;--text:#1c2733;--muted:#6b7a8c;
---red:#ffc7ce;--red-t:#9c0006;--yellow:#ffeb9c;--yellow-t:#7a5b00;--green:#c6efce;--green-t:#06602a;--accent:#e08a00;--radius:8px}
+--red:#ffc7ce;--red-t:#9c0006;--yellow:#ffeb9c;--yellow-t:#7a5b00;--green:#c6efce;--green-t:#06602a;--accent:#e08a00;--purple:#7c3aed;--radius:8px}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.45 "Segoe UI",system-ui,Arial,sans-serif;color:var(--text);background:var(--bg)}
 a{color:var(--navy2);text-decoration:none}a:hover{text-decoration:underline}
@@ -29,6 +29,8 @@ table.grid{border-collapse:collapse;width:100%;font-size:13px}.grid th,.grid td{
 .grid tbody tr:hover{background:#f8fafd}.grid.small td,.grid.small th{padding:5px 8px}.grid tfoot td{font-weight:700;background:#f6f8fb}
 .num{text-align:right;font-variant-numeric:tabular-nums;display:block}.empty{text-align:center;color:var(--muted);padding:18px!important}.clip{display:block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 a.sort{color:var(--text)}
+/* Auto-filled dummy values from Excel import, until a user edits the field */
+.dummy,.dummy .num{color:var(--purple)!important}.dummy{font-style:italic;text-decoration:underline dotted var(--purple);text-underline-offset:2px;cursor:help}
 tr.row-red td{background:var(--red)}tr.row-yellow td{background:var(--yellow)}tr.row-green td{background:var(--green)}
 .dot{display:inline-block;width:11px;height:11px;border-radius:50%;vertical-align:middle}.dot.red{background:#e0525e}.dot.yellow{background:#e8b400}.dot.green{background:#2fae62}
 .badge{display:inline-block;padding:1px 9px;border-radius:10px;font-size:12px;background:#e6ebf2}
