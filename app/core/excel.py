@@ -9,7 +9,13 @@ from openpyxl.utils import get_column_letter
 FILLS = {"row-green": "C6EFCE", "row-yellow": "FFEB9C", "row-red": "FFC7CE"}
 
 
-def xlsx_response(filename, headers, rows, sheet="Data", row_classes=None, money_cols=(), title=None):
+DUMMY_FONT = Font(color="7C3AED", italic=True)   # purple = auto-filled dummy value
+
+
+def xlsx_response(filename, headers, rows, sheet="Data", row_classes=None, money_cols=(), title=None,
+                  dummy_cells=None):
+    """dummy_cells: optional list (one entry per row) of 0-based column indices whose
+    value was auto-filled with dummy data; those cells are shown in purple italic."""
     wb = Workbook()
     ws = wb.active
     ws.title = sheet[:31]
@@ -32,6 +38,8 @@ def xlsx_response(filename, headers, rows, sheet="Data", row_classes=None, money
                 cell.number_format = "#,##0.00"
             if fill:
                 cell.fill = PatternFill("solid", fgColor=fill)
+            if dummy_cells and i < len(dummy_cells) and (c - 1) in dummy_cells[i]:
+                cell.font = DUMMY_FONT
     for c, h in enumerate(headers, 1):
         longest = max([len(str(h))] + [len(str(r[c - 1])) for r in rows[:200] if c - 1 < len(r) and r[c - 1] is not None])
         ws.column_dimensions[get_column_letter(c)].width = min(max(10, longest + 2), 48)
@@ -46,6 +54,7 @@ def xlsx_response(filename, headers, rows, sheet="Data", row_classes=None, money
 
 def module_export(module, user, args, filename=None):
     """Export a module's list honouring the same filters the user sees on screen."""
+    dummy_cells = None
     if module.export_override:
         headers, rows = module.export_override(user, args)
         classes = None
@@ -56,5 +65,10 @@ def module_export(module, user, args, filename=None):
         rows = [[(row.get(f.name + "__label") if f.kind == "ref" else f.excel(row.get(f.name))) for f in fields]
                 for row in data["rows"]]
         classes = [module.row_class(r) if module.row_class else None for r in data["rows"]]
+        # Mark auto-filled (dummy) cells so they export in purple, mirroring the UI.
+        dummy_cells = [
+            {i for i, f in enumerate(fields) if f.name in set((row.get("dummy_fields") or "").split(","))}
+            for row in data["rows"]
+        ]
     return xlsx_response(filename or "%s.xlsx" % module.slug, headers, rows, sheet=module.plural,
-                         row_classes=classes)
+                         row_classes=classes, dummy_cells=dummy_cells)
