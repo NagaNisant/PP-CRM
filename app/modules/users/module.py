@@ -40,4 +40,6 @@ module = Module(
     access={"view": [], "create": [], "edit": [], "delete": [], "export": []},     # admin only
     list_fields=["full_name", "email", "role", "regions", "active"],
     validate=validate, before_save=before_save, before_delete=before_delete, nav=("Admin", 90),
+    intro="Use Edit to change a person's e-mail, role or password. Each e-mail can belong to one account only. "
+          "Users can change their own password, but not their e-mail.",
 )

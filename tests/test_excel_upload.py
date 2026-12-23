@@ -63,21 +63,21 @@ def test_generate_sample_template():
 
 def test_find_or_create_marketing_user(app):
     with app.app_context():
-        uid, created, email, name = find_or_create_marketing_user("Kiran Sharma", "Gujarat")
+        uid, created, email, name = find_or_create_marketing_user("Asha Nair", "Gujarat")
         assert created is True
-        assert email == "kiransharma@gmail.com"
-        assert name == "Kiran Sharma"
+        assert email == "ashanair@gmail.com"
+        assert name == "Asha Nair"
 
         u = db.q1("SELECT * FROM users WHERE id=?", (uid,))
-        assert u["full_name"] == "Kiran Sharma"
-        assert u["email"] == "kiransharma@gmail.com"
+        assert u["full_name"] == "Asha Nair"
+        assert u["email"] == "ashanair@gmail.com"
         assert u["role"] == "marketing"
         assert check_password_hash(u["password_hash"], "12345678")
 
-        uid2, created2, email2, name2 = find_or_create_marketing_user("Kiran Sharma")
+        uid2, created2, email2, name2 = find_or_create_marketing_user("Asha Nair")
         assert created2 is False
         assert uid2 == uid
-        assert email2 == "kiransharma@gmail.com"
+        assert email2 == "ashanair@gmail.com"
 
 
 def test_followup_offer_status_excludes_received_and_quantity_confirmation(app, client):
@@ -219,7 +219,7 @@ def test_import_sample_excel_and_reupload_idempotent(app):
         assert res["created_offers"] == 17
         assert res["total_rows"] == 17
 
-        expected_engineers = ["Kiran Sharma", "Dinesh Kumar", "Vikas Shukla", "Sourabh Patil", "Jashwanth C"]
+        expected_engineers = ["Asha Nair", "Rohan Das", "Meera Joshi", "Arjun Sethi", "Nikhil B"]
         for eng in expected_engineers:
             clean = eng.replace(" ", "").lower() + "@gmail.com"
             u = db.q1("SELECT * FROM users WHERE lower(email)=lower(?)", (clean,))
@@ -756,7 +756,7 @@ def test_export_repeats_the_register_as_written(app, client):
     _login_admin(app, client)
     jan, late = datetime(2026, 1, 5), datetime(2026, 2, 3)
     rows = [
-        ["1", "Alpha  LTD", "WhatsApp", "Andha Pradesh", jan, jan, "Motor", 2, 1500.5, None, 20777, "Ti", "Gokul MM", None, None],
+        ["1", "Alpha  LTD", "WhatsApp", "Andha Pradesh", jan, jan, "Motor", 2, 1500.5, None, 20777, "Ti", "Ravi KK", None, None],
         ["2", "ALPHA Ltd", "E-Mail", "Gujarat", jan, late, "Pump+Spare", "Multiple", "Technical", "INR", "OA", "M/NM", None, None, None],
         ["3", "Beta", "E-mail", "Kerala", jan, None, "Spares", 1, 99, "INR", "B", "NM", "Asha Rao", None, None],
     ]
@@ -767,7 +767,7 @@ def test_export_repeats_the_register_as_written(app, client):
         return {ws.title: [list(r) for r in ws.iter_rows(min_row=2, values_only=True)] for ws in wb}
 
     with app.app_context():
-        db.execute("INSERT INTO users (full_name, email, role, active) VALUES ('Gokul M M', 'gokulmm@gmail.com', 'marketing', 1)")
+        db.execute("INSERT INTO users (full_name, email, role, active) VALUES ('Ravi K K', 'ravikk@gmail.com', 'marketing', 1)")
         import_excel_offers(io.BytesIO(_book(("January", rows))))
     got = export()
     assert list(got) == ["Jan-26"]                      # also the undated offer and the one dated in February
@@ -793,3 +793,66 @@ def test_export_repeats_the_register_as_written(app, client):
         assert after == before
     got = export()["Jan-26"]
     assert [r[:15] for r in got[1:]] == want[1:] and got[0][10] == "C"
+
+
+def test_duplicate_accounts_are_merged_and_then_refused(app):
+    import sqlite3
+    from app.modules.users.merge import merge_duplicate_users
+    with app.app_context():
+        db.execute("DROP INDEX uq_users_email")
+        ids = []
+        for name, mail, pw in [("Asha Rao", "asharao@gmail.com", "first-password"), ("Asha Rao", "AshaRao@gmail.com", "x"),
+                               ("Asha  Rao", "asharao@gmail.com", "y"), ("Asha R", "ashar@gmail.com", "z")]:
+            ids.append(db.execute("INSERT INTO users (full_name, email, role, active, password_hash) VALUES (?, ?, 'marketing', 1, ?)",
+                                  (name, mail, hash_password(pw))).lastrowid)
+        import_excel_offers(io.BytesIO(_book(("Jan", [_full("1", "A"), _full("2", "B")]))))
+        used = _offer("1")["assigned_engineer_id"]
+        assert used in ids[1:3]                                     # offers hang on a later copy ...
+        db.execute("INSERT INTO offer_drafts (user_id, data, updated_at) VALUES (?, '{}', 'now')", (used,))
+        db.execute("UPDATE offers SET created_by=?", (ids[2],))
+        merged, not_merged = merge_duplicate_users()
+        assert [(m["kept"], m["removed"]) for m in merged] == [(ids[0], ids[1:3])] and not_merged == []
+        assert [r["id"] for r in db.q("SELECT id FROM users WHERE role='marketing' ORDER BY id")] == [ids[0], ids[3]]
+        for no in "12":                                             # ... and move to the account that logs in
+            o = _offer(no)
+            assert o["assigned_engineer_id"] == o["created_by"] == ids[0]
+            assert '"assigned_engineer_id": %d' % ids[0] in o["register_data"]
+        assert db.q1("SELECT user_id FROM offer_drafts")["user_id"] == ids[0]
+        assert check_password_hash(db.q1("SELECT password_hash FROM users WHERE id=?", (ids[0],))["password_hash"], "first-password")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO users (full_name, email) VALUES ('Copy', 'ASHARAO@gmail.com')")
+
+
+def test_admin_changes_emails_and_users_only_their_password(app, client):
+    with app.app_context():
+        uid = db.execute("INSERT INTO users (full_name, email, role, active, password_hash) VALUES "
+                         "('Asha Rao', 'asharao@gmail.com', 'marketing', 1, ?)", (hash_password("old-password"),)).lastrowid
+        db.get_db().commit()
+
+    def email():
+        with app.app_context():
+            return db.q1("SELECT email FROM users WHERE id=?", (uid,))["email"]
+
+    form = {"_csrf": "testcsrf", "full_name": "Asha Rao", "role": "marketing", "active": "1", "password": ""}
+    _login_admin(app, client)
+    assert "/users/%d/edit" % uid in client.get("/users/").data.decode()        # Edit button on the row
+    client.post("/users/%d/edit" % uid, data=dict(form, email="asha@company.com"))
+    assert email() == "asha@company.com"
+    r = client.post("/users/%d/edit" % uid, data=dict(form, email="ADMIN@process-pumps.com"))
+    assert b"Already exists" in r.data and email() == "asha@company.com"
+
+    client.post("/logout", data={"_csrf": "testcsrf"})
+    client.get("/login")
+    with client.session_transaction() as sess:
+        token = sess["_csrf"]
+    client.post("/login", data={"_csrf": token, "email": "asha@company.com", "password": "old-password"})
+    client.get("/profile")
+    with client.session_transaction() as sess:
+        assert sess["uid"] == uid
+        token = sess["_csrf"]
+    client.post("/profile", data={"_csrf": token, "current_password": "old-password", "email": "me@else.com",
+                                  "new_password": "new-password", "confirm_password": "new-password"})
+    assert client.post("/users/%d/edit" % uid, data=dict(form, _csrf=token, email="me@else.com")).status_code == 403
+    assert email() == "asha@company.com"
+    with app.app_context():
+        assert check_password_hash(db.q1("SELECT password_hash FROM users WHERE id=?", (uid,))["password_hash"], "new-password")

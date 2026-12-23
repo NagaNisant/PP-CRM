@@ -103,6 +103,14 @@ def ensure_table(table, columns, indexes=()):
         db.execute('CREATE INDEX IF NOT EXISTS "idx_%s_%s" ON "%s"("%s")' % (table, col, table, col))
 
 
+def ensure_unique_emails():
+    """Let the database itself refuse a second account with the same e-mail. Skipped while
+    old duplicates exist: join those with `python manage.py merge-users`."""
+    db = get_db()
+    if not db.execute("SELECT 1 FROM users WHERE COALESCE(email, '') != '' GROUP BY lower(trim(email)) HAVING COUNT(*) > 1").fetchone():
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users(lower(trim(email))) WHERE COALESCE(email, '') != ''")
+
+
 def sync_schema(modules):
     db = get_db()
     db.executescript(CORE_DDL)
@@ -112,4 +120,6 @@ def sync_schema(modules):
     has_offers = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='offers'").fetchone()
     if has_offers:
         db.execute("UPDATE offers SET status='LIVE' WHERE status='Open'")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone():
+        ensure_unique_emails()
     db.commit()

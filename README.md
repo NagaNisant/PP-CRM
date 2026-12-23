@@ -10,7 +10,7 @@ python manage.py init-db          # creates tables + first admin (admin@process-
 python run.py                     # http://localhost:5000
 python tests/test_smoke.py        # end-to-end test of all four phases
 ```
-Add users under **Admin → Users**. Settings (SMTP, 7:00 AM digest time, reminder window…) are in `config.py` / env vars.
+Add users under **Admin → Users**; only an admin can change an e-mail, and each e-mail can belong to one account only (users change just their own password). Settings (SMTP, 7:00 AM digest time, reminder window…) are in `config.py` / env vars.
 Daily e-mail: the built-in scheduler sends at 07:00; with several workers use cron instead: `0 7 * * * python manage.py send-digests`.
 Without `SMTP_HOST` mails are written to `instance/outbox/` so you can inspect them.
 Legacy data: `python manage.py import-payments "Payment Details.xlsx"`.

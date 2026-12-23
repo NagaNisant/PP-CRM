@@ -978,23 +978,23 @@ def generate_sample_excel_template():
     ws.append(headers)
 
     sample_rows = [
-        ["1024", "Doshion Environment and Water Solutions", "E-Mail", "Gujarat", "30-09-2026", "01-10-2026", "Pump", "Multiple", 3163878.00, "INR", "D", "M", "Kiran Sharma", "LIVE", "2026-10"],
-        ["1025", "Bokaro Steel Plant", "E-Mail", "North East", "01-10-2026", "01-10-2026", "Pump", 2, 620000.00, "INR", "D", "M", "Dinesh Kumar", "LIVE", "2026-10"],
-        ["1026", "KRBL Ltd", "E-Mail", "North India", "30-09-2026", "01-10-2026", "Spare", "Multiple", 83109.00, "INR", "B", "M/NM", "Vikas Shukla", "LIVE", "2026-10"],
-        ["1027", "Premier Synthochem Industries", "E-Mail", "Maharashtra", "01-10-2026", "01-10-2026", "Spare", "Multiple", 328812.00, "INR", "20976", "M", "Sourabh Patil", "LIVE", "2026-10"],
-        ["1028", "Anthem BioScience", "Verbal", "Karnataka", "01-10-2026", "01-10-2026", "Spare", 1, 4500.00, "INR", "20978", "M", "Jashwanth C", "LIVE", "2026-10"],
-        ["1029", "Sail Rourkela", "Tender", "North East", "26-09-2026", "01-10-2026", "Pump", 1, 1250000.00, "INR", "B", "M", "Dinesh Kumar", "LIVE", "2026-10"],
-        ["1030", "Hindustan Zinc Limited", "E-Mail", "Rajasthan", "01-10-2026", "01-10-2026", "Pump", 3, 2025000.00, "INR", "B", "NM", "Vikas Shukla", "LIVE", "2026-10"],
-        ["1031", "Panchmukhi Pharma Chem", "Verbal", "Karnataka", "03-10-2026", "03-10-2026", "Pump", "Multiple", 104776.00, "INR", "20982", "M", "Jashwanth C", "LIVE", "2026-10"],
-        ["1032", "Testmacs Industries Pvt Ltd", "E-Mail", "North East", "01-10-2026", "03-10-2026", "Pump", 1, 4122000.00, "INR", "B", "M", "Dinesh Kumar", "LIVE", "2026-10"],
-        ["1033", "DAE STORES UNIT", "Tender", "Tamil Nadu", "15-09-2026", "05-10-2026", "Pump", 4, 780000.00, "INR", "B", "NM", "Dinesh Kumar", "LIVE", "2026-10"],
-        ["1036", "The Phosphate Company Ltd", "E-Mail", "North East", "04-10-2026", "05-10-2026", "Spare", "Multiple", 227049.00, "INR", "OA", "NM", "Dinesh Kumar", "Order Acquired", "2026-10"],
-        ["1037", "Beekay Engineering Corporation", "E-Mail", "North India", "05-10-2026", "05-10-2026", "Pump", "Multiple", 825788.00, "INR", "B", "M", "Vikas Shukla", "LIVE", "2026-10"],
-        ["1039", "National Fertilizers Limited", "E-Mail", "Madhya Pradesh", "03-10-2026", "05-10-2026", "Spare", "Multiple", 271670.00, "INR", "D", "M", "Vikas Shukla", "LIVE", "2026-10"],
-        ["1040", "VRL Automation Engineering", "E-Mail", "Karnataka", "05-10-2026", "06-10-2026", "Pump", "Multiple", "Technical", "INR", "D", "M", "Jashwanth C", "LIVE", "2026-10"],
-        ["1041", "Bioneu Life Sciences Pvt Ltd", "E-Mail", "Andhra Pradesh", "05-10-2026", "06-10-2026", "Pump", 5, 4102425.00, "INR", "B", "M", "Dinesh Kumar", "LIVE", "2026-10"],
-        ["1046", "Alufluoride LTD", "E-Mail", "Andhra Pradesh", "07-10-2026", "07-10-2026", "Pump+Spares", "Multiple", 4723093.00, "INR", "OA", "M", "Dinesh Kumar", "Order Acquired", "2026-10"],
-        ["1057", "Hamon Cooling Systems Pvt Ltd.", "Spares", "Maharashtra", "08-10-2026", "09-10-2026", "Spare", "Multiple", 173368.00, "INR", "B", "M", "Sourabh Patil", "LIVE", "2026-10"]
+        ["1024", "Example Customer 01 Pvt Ltd", "E-Mail", "Gujarat", "30-09-2026", "01-10-2026", "Pump", "Multiple", 50000.00, "INR", "D", "M", "Asha Nair", "LIVE", "2026-10"],
+        ["1025", "Example Customer 02 Pvt Ltd", "E-Mail", "North East", "01-10-2026", "01-10-2026", "Pump", 2, 100000.00, "INR", "D", "M", "Rohan Das", "LIVE", "2026-10"],
+        ["1026", "Example Customer 03 Pvt Ltd", "E-Mail", "North India", "30-09-2026", "01-10-2026", "Spare", "Multiple", 150000.00, "INR", "B", "M/NM", "Meera Joshi", "LIVE", "2026-10"],
+        ["1027", "Example Customer 04 Pvt Ltd", "E-Mail", "Maharashtra", "01-10-2026", "01-10-2026", "Spare", "Multiple", 200000.00, "INR", "10004", "M", "Arjun Sethi", "LIVE", "2026-10"],
+        ["1028", "Example Customer 05 Pvt Ltd", "Verbal", "Karnataka", "01-10-2026", "01-10-2026", "Spare", 1, 250000.00, "INR", "10005", "M", "Nikhil B", "LIVE", "2026-10"],
+        ["1029", "Example Customer 06 Pvt Ltd", "Tender", "North East", "26-09-2026", "01-10-2026", "Pump", 1, 300000.00, "INR", "B", "M", "Rohan Das", "LIVE", "2026-10"],
+        ["1030", "Example Customer 07 Pvt Ltd", "E-Mail", "Rajasthan", "01-10-2026", "01-10-2026", "Pump", 3, 350000.00, "INR", "B", "NM", "Meera Joshi", "LIVE", "2026-10"],
+        ["1031", "Example Customer 08 Pvt Ltd", "Verbal", "Karnataka", "03-10-2026", "03-10-2026", "Pump", "Multiple", 400000.00, "INR", "10008", "M", "Nikhil B", "LIVE", "2026-10"],
+        ["1032", "Example Customer 09 Pvt Ltd", "E-Mail", "North East", "01-10-2026", "03-10-2026", "Pump", 1, 450000.00, "INR", "B", "M", "Rohan Das", "LIVE", "2026-10"],
+        ["1033", "Example Customer 10 Pvt Ltd", "Tender", "Tamil Nadu", "15-09-2026", "05-10-2026", "Pump", 4, 500000.00, "INR", "B", "NM", "Rohan Das", "LIVE", "2026-10"],
+        ["1036", "Example Customer 11 Pvt Ltd", "E-Mail", "North East", "04-10-2026", "05-10-2026", "Spare", "Multiple", 550000.00, "INR", "OA", "NM", "Rohan Das", "Order Acquired", "2026-10"],
+        ["1037", "Example Customer 12 Pvt Ltd", "E-Mail", "North India", "05-10-2026", "05-10-2026", "Pump", "Multiple", 600000.00, "INR", "B", "M", "Meera Joshi", "LIVE", "2026-10"],
+        ["1039", "Example Customer 13 Pvt Ltd", "E-Mail", "Madhya Pradesh", "03-10-2026", "05-10-2026", "Spare", "Multiple", 650000.00, "INR", "D", "M", "Meera Joshi", "LIVE", "2026-10"],
+        ["1040", "Example Customer 14 Pvt Ltd", "E-Mail", "Karnataka", "05-10-2026", "06-10-2026", "Pump", "Multiple", "Technical", "INR", "D", "M", "Nikhil B", "LIVE", "2026-10"],
+        ["1041", "Example Customer 15 Pvt Ltd", "E-Mail", "Andhra Pradesh", "05-10-2026", "06-10-2026", "Pump", 5, 750000.00, "INR", "B", "M", "Rohan Das", "LIVE", "2026-10"],
+        ["1046", "Example Customer 16 Pvt Ltd", "E-Mail", "Andhra Pradesh", "07-10-2026", "07-10-2026", "Pump+Spares", "Multiple", 800000.00, "INR", "OA", "M", "Rohan Das", "Order Acquired", "2026-10"],
+        ["1057", "Example Customer 17 Pvt Ltd", "Spares", "Maharashtra", "08-10-2026", "09-10-2026", "Spare", "Multiple", 850000.00, "INR", "B", "M", "Arjun Sethi", "LIVE", "2026-10"]
     ]
 
     for r in sample_rows:

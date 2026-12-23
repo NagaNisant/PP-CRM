@@ -6,6 +6,7 @@ manage.py - command line helpers.
   python manage.py send-digests [--force]      send the daily activity e-mails now (use with cron at 07:00)
   python manage.py import-payments FILE.xlsx   load the legacy 'Payment Details' workbook
   python manage.py import-offers FILE.xlsx     load/update offers from Excel workbook
+  python manage.py merge-users                 join accounts created twice with the same e-mail (back up first)
   python manage.py remember-register FILE.xlsx store the register's own wording for offers already imported
                                                (used by the Excel download; changes nothing else)
 """
@@ -64,6 +65,15 @@ def main(argv):
             for r in res["warnings"]:
                 print("CHECK  %s: %s %s - %s" % (r["where"], r["offer_no"], r["customer"], "; ".join(r["issues"])))
             print("Left blank:", res["blank_fields"])
+    elif cmd == "merge-users":
+        from app.modules.users.merge import merge_duplicate_users
+        with app.app_context():
+            merged, not_merged = merge_duplicate_users()
+            for m in merged:
+                print("MERGED  %(name)s <%(email)s>: kept account %(kept)s, removed %(removed)s" % m)
+            for email in not_merged:
+                print("NOT MERGED  %s: same e-mail but different name or role" % email)
+            print("%d e-mail(s) merged" % len(merged))
     elif cmd == "remember-register":
         from app.modules.offers.importer import import_excel_offers
         with app.app_context():
