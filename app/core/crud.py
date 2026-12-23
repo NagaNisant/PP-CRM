@@ -77,10 +77,14 @@ def process_form(module, old, user):
             module.hooks["prepare"](data, old, g.user)
     except ValidationError as e:
         errors.update(e.errors)
+    before = None                # the record as it was, when blanks from an import may stay blank
+    if old and module.allow_blank_on_edit:
+        before = dict(old, **(module.extra_values(old) if module.extra_values else {}))
     for f in module.form_fields:
         if not editable(f):
             continue
-        if f.required and _empty(f, data.get(f.name)) and f.name not in errors:
+        if (f.required and _empty(f, data.get(f.name)) and f.name not in errors
+                and not (before is not None and _empty(f, before.get(f.name)))):
             errors[f.name] = "This field is required"
         if f.unique and f.stored and data.get(f.name) and f.name not in errors:
             dup = db.q1('SELECT id FROM "%s" WHERE lower("%s")=lower(?) AND id != ?' % (module.table, f.name),

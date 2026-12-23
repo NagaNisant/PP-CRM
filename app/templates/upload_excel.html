@@ -66,6 +66,41 @@
   </div>
   {% endif %}
 
+  {% if result.not_imported %}
+  <h3 style="margin-top:1.25rem; color:#b71c1c;">Rows Not Imported ({{ result.not_imported|length }})</h3>
+  <p class="muted">Correct these in your Excel file and upload it again. Total rows can be ignored.</p>
+  <div class="table-wrap" style="max-height:320px; overflow:auto;">
+    <table class="grid" style="background:#fff;">
+      <thead><tr><th>Where</th><th>Offer no</th><th>Customer</th><th>Reason</th></tr></thead>
+      <tbody>
+        {% for r in result.not_imported %}
+        <tr><td>{{ r.where }}</td><td>{{ r.offer_no }}</td><td>{{ r.customer }}</td><td>{{ r.reason }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  {% if result.warnings %}
+  <h3 style="margin-top:1.25rem; color:#e65100;">Imported, Please Check ({{ result.warnings|length }})</h3>
+  <p class="muted">Values that were not recognised were left out, not guessed.</p>
+  <div class="table-wrap" style="max-height:320px; overflow:auto;">
+    <table class="grid" style="background:#fff;">
+      <thead><tr><th>Where</th><th>Offer no</th><th>Customer</th><th>Check</th></tr></thead>
+      <tbody>
+        {% for r in result.warnings %}
+        <tr><td>{{ r.where }}</td><td>{{ r.offer_no }}</td><td>{{ r.customer }}</td><td>{{ r.issues|join('; ') }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  {% if result.blank_fields %}
+  <p style="margin-top:1.25rem;"><strong>Left blank in the CRM:</strong>
+    {% for label, n in result.blank_fields.items() %}{{ label }} ({{ n }}){% if not loop.last %}, {% endif %}{% endfor %}</p>
+  {% endif %}
+
   {% if result.skipped_rows %}
   <p class="muted" style="margin-top:0.5rem;">Note: {{ result.skipped_rows }} empty separator row(s) were skipped.</p>
   {% endif %}
@@ -110,7 +145,7 @@
         <li><strong>Region</strong>: Gujarat, Maharashtra, Karnataka, Tamil Nadu, North East, etc.</li>
         <li><strong>Enq Received & Offer Sent on</strong>: Dates in DD-MM-YYYY format.</li>
         <li><strong>Item & MOC</strong>: Pump / Spare / Both; Metallic (M) / Non-Metallic (NM).</li>
-        <li><strong>Nos & Offered Price</strong>: Quantity and quoted value (handles 'Multiple' and 'Technical').</li>
+        <li><strong>Nos & Offered Price</strong>: Quantity and quoted value ('Multiple' is accepted; a 'Technical' price is left blank).</li>
         <li><strong>Person (Marketing Engineer)</strong>: If the user does not exist, an account is created with:
           <ul style="margin:0.25rem 0;">
             <li>Email: <code>'name'@gmail.com</code></li>
@@ -121,7 +156,7 @@
       </ul>
 
       <div style="margin-top:1rem; padding:0.75rem; background:#fff3e0; border-left:3px solid #ff9800; border-radius:4px;">
-        <strong>Automatic Dummy Data:</strong> If any cell or details (such as customer address, missing contact numbers, missing dates or prices) are blank, the software automatically fills realistic dummy values.
+        <strong>Blank or unclear cells stay blank:</strong> nothing is guessed. After the upload you get a list of rows that were not imported (such as total rows, or an offer number used for two customers) and of values to check. A blank currency is taken as INR and shown in purple.
       </div>
 
       <div style="margin-top:1rem;">
@@ -179,6 +214,13 @@
 </div>
 
 <script>
+document.getElementById('upload_form').addEventListener('submit', function() {
+  var btn = document.getElementById('btn_submit');
+  btn.disabled = true;                       // a second click would start a second import
+  btn.textContent = 'Importing, please wait...';
+});
+window.addEventListener('pageshow', function(e) { if (e.persisted) { location.reload(); } });
+
 function updateFileLabel(input) {
   var label = document.getElementById('file_label');
   if (input.files && input.files.length > 0) {

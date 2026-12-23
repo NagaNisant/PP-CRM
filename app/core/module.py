@@ -83,7 +83,9 @@ class Module:
                  before_delete=None, after_delete=None, extra_values=None, prefill=None,
                  actions=(), related=(), widgets=(), nav=("Sales", 50), comments=False,
                  panel=None, row_class=None, routes=None, intro=None, indexes=(),
-                 export_override=None, new_label=None, comment_roles=R.ALL, list_actions=()):
+                 export_override=None, new_label=None, comment_roles=R.ALL, list_actions=(),
+                 allow_blank_on_edit=False, export_month_field=None, export_order_field=None,
+                 export_headers=None, export_value=None, export_month=None):
         self.key, self.label = key, label
         self.plural = plural or label + "s"
         self.table = table or key
@@ -98,6 +100,13 @@ class Module:
         self.access.setdefault("comment", comment_roles)
         self.scope, self.row_permission = scope, row_permission
         self.label_sql, self.default_order = label_sql, default_order
+        # True: editing may leave a required field blank if it was already blank (imported records)
+        self.allow_blank_on_edit = allow_blank_on_edit
+        self.export_month_field = export_month_field     # date field: the Excel export gets one tab per month
+        self.export_headers = export_headers or {}       # field name -> heading in the Excel export
+        self.export_value = export_value                 # (row, field, value) -> value written to Excel
+        self.export_month = export_month                 # (row) -> "2026-01", overrides export_month_field
+        self.export_order_field = export_order_field     # ... and rows inside a tab follow this field
         self.default_filters = default_filters or {}
         self.page_size = page_size
         self._list_fields, self._export_fields = list_fields, export_fields
