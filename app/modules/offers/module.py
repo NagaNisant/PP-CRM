@@ -58,6 +58,9 @@ FIELDS = [
     # Comma-separated list of field names that were auto-filled with dummy values
     # on Excel import. Rendered in purple until the user edits that field.
     Text("dummy_fields", form=False, list=False, hidden=True),
+    # JSON written by the Excel import: the register's own wording and month sheet (see export_value).
+    Text("register_data", form=False, list=False, hidden=True),
+    Computed("crm_status", "CRM status", sql="t.status", list=False, filter=False),
 ]
 
 
@@ -144,7 +147,8 @@ def prefill(args, user):
 def make_revision(row, user, data):
     rev = next_revision(row["revision"] or "")
     cols = {f.name: row.get(f.name) for f in module.stored_fields}
-    cols.update(offer_no=row["base_no"] + rev, revision=rev, is_latest=1, offer_pdf=None, offer_date=today_iso())
+    cols.update(offer_no=row["base_no"] + rev, revision=rev, is_latest=1, offer_pdf=None, offer_date=today_iso(),
+                register_data=None)
     new_id = module.insert(cols, user["id"])
     db.execute("UPDATE offers SET is_latest=0 WHERE base_no=? AND id != ?", (row["base_no"], new_id))
     return ("Revision %s created. Update the price if needed and attach the revised offer PDF." % (row["base_no"] + rev),
@@ -288,10 +292,12 @@ def routes(bp):
                 try:
                     result = import_excel_offers(f, g.user["id"], filename=f.filename)
                     if result.get("ok"):
+                        left_out = len(result["not_imported"])
                         msg = (
                             f"Import complete: {result['created_offers']} offer(s) created, "
                             f"{result['updated_offers']} offer(s) updated, "
                             f"{len(result['created_users'])} new marketing engineer(s) registered."
+                            + (f" {left_out} row(s) were not imported - see below." if left_out else "")
                         )
                         flash(msg, "ok")
                     else:
@@ -373,6 +379,54 @@ def w_followups(user):
                        cls=lambda r: "row-red" if r["next_followup_date"] < today_iso() else "row-yellow")
 
 
+# Excel download: same columns, headings and wording as the Enquiry Register, then the CRM-only columns.
+EXPORT_COLS = ["offer_no", "customer_id", "enquiry_mode", "region", "enquiry_date", "offer_date", "item_type", "quantity",
+               "quoted_value", "currency", "rating", "moc", "assigned_engineer_id", "status", "month",
+               "crm_status", "revision", "enquiry_no", "next_followup_date", "is_latest", "followup_count", "last_followup"]
+REGISTER_HEADERS = {
+    "customer_id": "Customer", "enquiry_mode": "Enquiry Type", "enquiry_date": "Enq Received on",
+    "offer_date": "Offer Sent on", "item_type": "Item", "quantity": "Nos", "quoted_value": "Offered Price",
+    "currency": "Currency", "moc": "MOC", "assigned_engineer_id": "Person",
+}
+REGISTER_WORDS = {      # for offers entered in the CRM, or changed there after the import
+    "enquiry_mode": {"Email": "E-mail"}, "item_type": {"Both": "Pump+Spare"},
+    "moc": {"Metallic only": "M", "Non-Metallic only": "NM", "Both Metallic and Non-Metallic": "M/NM"},
+}
+
+
+def _register(row):
+    if "_register" not in row:
+        row["_register"] = json.loads(row.get("register_data") or "{}")
+    return row["_register"]
+
+
+def export_month(row):
+    """The register sheet the offer came from; otherwise the month of the offer date."""
+    return _register(row).get("month") or (row.get("offer_date") or "")[:7]
+
+
+def export_value(row, field, value):
+    """The cell as written in the register, unless the value was changed in the CRM since."""
+    name, reg = field.name, _register(row)
+    written = reg.get("written", {})
+    if name in written:
+        text = written[name]
+        if name == "month":
+            return text
+        if name == "customer_id":
+            unchanged = str(text).lower() == str(value or "").lower()
+        else:
+            unchanged = row.get(name) == reg["converted"].get(name) or (
+                name == "quantity" and str(row.get(name)) == str(reg["converted"].get(name)))
+        if unchanged:
+            if field.kind == "date" and value:
+                return value                    # a real date, also where the register has it as text
+            if field.kind == "money" and value is not None:
+                return float(text) if isinstance(text, (int, float)) else value
+            return text
+    return REGISTER_WORDS.get(name, {}).get(value, value)
+
+
 module = Module(
     "offers", "Offer", FIELDS, plural="Offers", label_sql="{t}.offer_no || ' - ' || COALESCE((SELECT name FROM customers c WHERE c.id = {t}.customer_id), '')",
     access={"view": R.ALL, "create": [R.ADMIN, R.APPLICATION, R.MARKETING], "edit": [R.ADMIN, R.APPLICATION, R.MARKETING], "delete": [],
@@ -382,7 +436,8 @@ module = Module(
                  "currency", "rating", "status", "assigned_engineer_id", "next_followup_date", "offer_pdf", "is_latest"],
     default_filters={"is_latest": "1"}, default_order="offer_date DESC, id DESC",
     prefill=prefill, prepare=prepare, validate=validate, before_save=before_save, after_save=after_save,
-    extra_values=extra_values, panel=panel, row_class=row_class, routes=routes, nav=("Sales", 10),
+    extra_values=extra_values, allow_blank_on_edit=True, export_month_field="offer_date", export_order_field="offer_no",
+    export_fields=EXPORT_COLS, export_headers=REGISTER_HEADERS, export_value=export_value, export_month=export_month, panel=panel, row_class=row_class, routes=routes, nav=("Sales", 10),
     actions=[Action("revise", "Create revision", make_revision, roles=[R.ADMIN, R.APPLICATION, R.MARKETING], when=lambda r, u: bool(r["is_latest"]),
                     confirm="Create the next revision of this offer?")],
     related=[Related("followups", "offer_id", "Follow-up history", add_label="Add follow-up / rate this offer")],

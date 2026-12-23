@@ -1,24 +1,42 @@
 """excel.py - one function that turns headers + rows into a styled .xlsx download."""
+import re
 from datetime import date, datetime
 from io import BytesIO
 from flask import Response
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from .util import parse_date
 
 FILLS = {"row-green": "C6EFCE", "row-yellow": "FFEB9C", "row-red": "FFC7CE"}
 
 
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 DUMMY_FONT = Font(color="7C3AED", italic=True)   # purple = auto-filled dummy value
 
 
 def xlsx_response(filename, headers, rows, sheet="Data", row_classes=None, money_cols=(), title=None,
-                  dummy_cells=None):
+                  dummy_cells=None, sheet_names=None):
     """dummy_cells: optional list (one entry per row) of 0-based column indices whose
-    value was auto-filled with dummy data; those cells are shown in purple italic."""
+    value was auto-filled with dummy data; those cells are shown in purple italic.
+    sheet_names: optional list (one entry per row) naming the tab each row goes on;
+    tabs appear in the order their names first occur."""
     wb = Workbook()
-    ws = wb.active
-    ws.title = sheet[:31]
+    wb.remove(wb.active)
+    tabs = {}
+    for i in range(len(rows)):
+        tabs.setdefault(sheet_names[i] if sheet_names else sheet, []).append(i)
+    for name, idx in (tabs or {sheet: []}).items():
+        pick = lambda values: [values[i] for i in idx] if values else None
+        _write_sheet(wb.create_sheet(name[:31]), headers, pick(rows) or [], pick(row_classes), money_cols, title,
+                     pick(dummy_cells))
+    buf = BytesIO()
+    wb.save(buf)
+    return Response(buf.getvalue(), mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="%s"' % filename})
+
+
+def _write_sheet(ws, headers, rows, row_classes, money_cols, title, dummy_cells):
     r0 = 1
     if title:
         ws.cell(row=1, column=1, value=title).font = Font(bold=True, size=13)
@@ -46,24 +64,39 @@ def xlsx_response(filename, headers, rows, sheet="Data", row_classes=None, money
     ws.freeze_panes = ws.cell(row=r0 + 1, column=1)
     if rows:
         ws.auto_filter.ref = "A%d:%s%d" % (r0, get_column_letter(len(headers)), r0 + len(rows))
-    buf = BytesIO()
-    wb.save(buf)
-    return Response(buf.getvalue(), mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": 'attachment; filename="%s"' % filename})
+
+
+def _natural(value):
+    """Sort key that puts 0999 before 1000 and 1000 before 1000A."""
+    return [(0, int(p), "") if p.isdecimal() else (1, 0, p.lower()) for p in re.split(r"(\d+)", str(value or "")) if p]
+
+
+def _month_tab(value):
+    d = parse_date(value + "-01") if value else None
+    return "%s-%02d" % (MONTHS[d.month - 1], d.year % 100) if d else None
 
 
 def module_export(module, user, args, filename=None):
     """Export a module's list honouring the same filters the user sees on screen."""
-    dummy_cells = None
+    dummy_cells = sheet_names = None
     if module.export_override:
         headers, rows = module.export_override(user, args)
         classes = None
     else:
         data = module.query(user, filters=args, sort=args.get("sort"), direction=args.get("dir", "asc"))
         fields = module.export_fields
-        headers = [f.label for f in fields]
-        rows = [[(row.get(f.name + "__label") if f.kind == "ref" else f.excel(row.get(f.name))) for f in fields]
-                for row in data["rows"]]
+        by = module.export_month_field
+        if by:      # one tab per month, oldest first; rows without a date go last on their own tab
+            # Months in order; inside a month keep the sort chosen on screen, else go by record number.
+            if not args.get("sort") and module.export_order_field:
+                data["rows"].sort(key=lambda r: _natural(r.get(module.export_order_field)))
+            month = module.export_month or (lambda r: (r.get(by) or "")[:7])
+            data["rows"].sort(key=lambda r: month(r) or "9999")
+            sheet_names = [_month_tab(month(r)) or "No %s" % module.by_name[by].label.lower() for r in data["rows"]]
+        headers = [module.export_headers.get(f.name, f.label) for f in fields]
+        value = module.export_value or (lambda row, f, v: v)
+        rows = [[value(row, f, row.get(f.name + "__label") if f.kind == "ref" else f.excel(row.get(f.name)))
+                 for f in fields] for row in data["rows"]]
         classes = [module.row_class(r) if module.row_class else None for r in data["rows"]]
         # Mark auto-filled (dummy) cells so they export in purple, mirroring the UI.
         dummy_cells = [
@@ -71,4 +104,4 @@ def module_export(module, user, args, filename=None):
             for row in data["rows"]
         ]
     return xlsx_response(filename or "%s.xlsx" % module.slug, headers, rows, sheet=module.plural,
-                         row_classes=classes, dummy_cells=dummy_cells)
+                         row_classes=classes, dummy_cells=dummy_cells, sheet_names=sheet_names)

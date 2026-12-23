@@ -231,7 +231,7 @@ def test_import_sample_excel_and_reupload_idempotent(app):
         offer_1040 = db.q1("SELECT * FROM offers WHERE offer_no='1040'")
         assert offer_1040 is not None
         assert offer_1040["quantity"] == "Multiple"
-        assert offer_1040["quoted_value"] > 0
+        assert offer_1040["quoted_value"] is None      # "Technical" = no price yet, never invented
         assert offer_1040["moc"] == "Metallic only"
 
         # Offer 1026 has M/NM -> Both Metallic and Non-Metallic
@@ -280,7 +280,7 @@ def test_different_excel_formats_and_edge_cases(app, client):
     ws_data.append(["R. K. Verma", "Alpha Chemical Ltd", "7001", "Multiple", "Rs. 1,50,000/-", "Madhya Pradhesh", "CorpA", "100", "M/NM", "01-Oct-2026", "05-Oct-2026"])
     ws_data.append(["r. k. verma", "Alpha Chemical Ltd", "7001", "5", "#N/A", "Madhya Pradesh", "CorpA", "100", "M", 46296, 46300])  # duplicate offer_no + Excel serial dates + case-insensitive user
     ws_data.append(["---", None, None, None, None, None, None, None, None, None, None])  # missing everything except punctuation person
-    ws_data.append(["Meena Iyer", "Beta Industries", "7002A", "mult", "Technical", "Tamilnadu", "CorpB", "200", "NM", "10/10/2026", "09/10/2026"])  # offer_date < enquiry_date clamped
+    ws_data.append(["Meena Iyer", "Beta Industries", "7002A", "mult", "Technical", "Tamilnadu", "CorpB", "200", "NM", "10/10/2026", "09/10/2026"])  # offer_date < enquiry_date: kept and flagged
     buf = io.BytesIO()
     wb.save(buf)
 
@@ -307,7 +307,9 @@ def test_different_excel_formats_and_edge_cases(app, client):
         o7002a = db.q1("SELECT * FROM offers WHERE offer_no='7002A'")
         assert o7002a["quantity"] == "Multiple"
         assert o7002a["region"] == "Tamil Nadu"
-        assert o7002a["offer_date"] >= o7002a["enquiry_date"]
+        assert (o7002a["enquiry_date"], o7002a["offer_date"]) == ("2026-10-10", "2026-10-09")
+        assert o7001["quoted_value"] == 150000          # "#N/A" in the later row does not wipe the price
+        assert db.q1("SELECT COUNT(*) AS n FROM offers")["n"] == 2      # the "---" row is not an offer
         rk_users = db.q("SELECT * FROM users WHERE lower(full_name)='r. k. verma'")
         assert len(rk_users) == 1
         assert rk_users[0]["email"] == "rkverma@gmail.com"
@@ -573,3 +575,221 @@ def test_web_upload_admin_and_permissions(app, client):
 
     r_forbidden = client.get("/offers/upload-excel")
     assert r_forbidden.status_code == 403
+
+
+HEAD = ["Offer no", "Customer", "Enquiry Type", "Region", "Enq Received on", "Offer Sent on", "Item", "Nos",
+        "Offered Price", "Curency", "Rating", "MOC", "Person", "Status", "Month"]
+
+
+def _book(*sheets):
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for title, rows in sheets:
+        ws = wb.create_sheet(title)
+        ws.append(HEAD)
+        for r in rows:
+            ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _full(no, cust, **kw):
+    row = dict(zip(HEAD, [no, cust, "E-mail", "Gujarat", "01-10-2026", "02-10-2026", "Pump", 2, 1000, "INR", "B", "M", "Asha Rao"]))
+    row.update(kw)
+    return [row.get(h) for h in HEAD]
+
+
+def _offer(no):
+    return db.q1("SELECT * FROM offers WHERE offer_no=?", (no,))
+
+
+def test_blank_cells_are_never_invented(app):
+    with app.app_context():
+        res = import_excel_offers(io.BytesIO(_book(("Jan", [["1", "Blank Co"]]))))
+        assert res["ok"] and res["created_offers"] == 1
+        o = _offer("1")
+        for f in ("contact_id", "offer_date", "region", "enquiry_no", "enquiry_date", "enquiry_mode", "item_type", "moc",
+                  "quantity", "quoted_value", "offer_pdf", "assigned_engineer_id", "rating", "next_followup_date"):
+            assert o[f] is None, f
+        assert (o["status"], o["currency"], o["dummy_fields"]) == ("LIVE", "INR", "currency")
+        cust = db.q1("SELECT * FROM customers")
+        assert cust["address"] is None and cust["region"] is None
+        assert db.q("SELECT * FROM customers_contacts") == []
+        assert res["blank_fields"]["Price"] == 1 and res["warnings"] == []
+
+
+def test_unrecognised_values_are_left_blank_and_reported(app):
+    with app.app_context():
+        res = import_excel_offers(io.BytesIO(_book(("Feb", [
+            _full("1", "A", Rating=20777, MOC="Titanium", Item="Motor", Region="Atlantis", **{"Enquiry Type": "WhatsApp"}),
+            _full("2", "B", Region="Andha Pradesh", Nos="Multple", Rating="Technical", **{"Offered Price": "Technical"}),
+            _full("3", "C", **{"Offer Sent on": "02-072026"}),
+        ]))))
+        o = _offer("1")
+        assert [o[f] for f in ("rating", "moc", "item_type", "region", "enquiry_mode")] == [None] * 5
+        assert res["warnings"][0]["where"] == "Feb, row 2"
+        assert "Rating not recognised: 20777" in res["warnings"][0]["issues"]
+        assert len(res["warnings"][0]["issues"]) == 5
+        o = _offer("2")
+        assert (o["region"], o["quantity"], o["quoted_value"], o["rating"]) == ("Andhra Pradesh", "Multiple", None, None)
+        assert _offer("3")["offer_date"] is None
+        assert [w["offer_no"] for w in res["warnings"]] == ["1", "3"]
+
+
+def test_total_rows_and_reused_numbers_are_not_imported(app):
+    total = [None] * 8 + [999999]
+    with app.app_context():
+        res = import_excel_offers(io.BytesIO(_book(
+            ("Jan", [_full("10", "First Co"), _full("10", "Second Co"), total]),
+            ("Feb", [_full("11", "Third Co"), _full("11", "third  co", Rating="A"), ["12"], [None, "No Number Co"], total]),
+        )))
+        assert res["created_offers"] == 2
+        assert [(r["where"], r["offer_no"]) for r in res["not_imported"]] == [
+            ("Jan, row 3", "10"), ("Jan, row 4", ""), ("Feb, row 4", "12"), ("Feb, row 5", ""), ("Feb, row 6", "")]
+        assert "Jan, row 2" in res["not_imported"][0]["reason"]
+        assert db.q1("SELECT c.name FROM offers o JOIN customers c ON c.id=o.customer_id WHERE offer_no='10'")["name"] == "First Co"
+        assert _offer("11")["rating"] == "A"        # same customer: the later row updates the offer
+        assert db.q1("SELECT SUM(quoted_value) AS v FROM offers")["v"] == 2000
+
+
+def test_reupload_keeps_crm_edits_and_clears_old_invented_values(app):
+    data = _book(("Jan", [["1", "Blank Co"]]))
+    with app.app_context():
+        import_excel_offers(io.BytesIO(data))
+        db.execute("UPDATE offers SET rating='A', status='Lost', quoted_value=85000, next_followup_date='2027-01-01', "
+                   "dummy_fields='quoted_value,next_followup_date'")
+        assert import_excel_offers(io.BytesIO(data))["updated_offers"] == 1
+        o = _offer("1")
+        assert (o["rating"], o["status"]) == ("A", "Lost")
+        assert (o["quoted_value"], o["next_followup_date"]) == (None, None)
+
+
+def test_two_simultaneous_uploads_do_not_duplicate(app):
+    import threading
+    data = _book(("Jan", [_full(str(i), "Cust %d" % i) for i in range(1, 201)]))
+    results, gate = [], threading.Barrier(2)
+
+    def run():
+        with app.app_context():
+            gate.wait()
+            results.append(import_excel_offers(io.BytesIO(data)))
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert all(r["ok"] for r in results), results
+    assert sorted(r["created_offers"] for r in results) == [0, 200]
+    with app.app_context():
+        assert db.q1("SELECT COUNT(*) AS n FROM offers")["n"] == 200
+
+
+def test_imported_offer_with_blanks_can_be_viewed_and_edited(app, client):
+    _login_admin(app, client)
+    r = client.post("/offers/upload-excel", data={"_csrf": "testcsrf", "excel_file": (io.BytesIO(_book(
+        ("Jan", [["1", "Blank Co"], _full("2", "X", Rating="20777"), _full("2", "Y")]))), "r.xlsx")},
+        content_type="multipart/form-data")
+    html = r.data.decode()
+    assert "Rows Not Imported (1)" in html and "Imported, Please Check (1)" in html and "Left blank in the CRM" in html
+    with app.app_context():
+        oid = _offer("1")["id"]
+    for url in ("/", "/offers/", "/offers/%d" % oid, "/offers/%d/edit" % oid, "/offers/export.xlsx", "/customers/",
+                "/analytics/offers?rating=B", "/offers/get-offer-data?id=%d" % oid):
+        assert client.get(url).status_code == 200, url
+    form = {"_csrf": "testcsrf", "cust_name": "Blank Co", "offer_no": "1", "currency": "INR", "rating": "C", "status": "Lost"}
+    client.post("/offers/%d/edit" % oid, data=form)
+    with app.app_context():
+        o = _offer("1")
+        assert (o["rating"], o["status"], o["contact_id"]) == ("C", "Lost", None)
+        assert db.q("SELECT * FROM customers_contacts") == []
+    # a required value that IS filled in still cannot be wiped
+    client.post("/offers/%d/edit" % oid, data=dict(form, cust_name="", rating="D"))
+    with app.app_context():
+        assert _offer("1")["rating"] == "C"
+
+
+def test_offers_export_has_one_tab_per_month(app, client):
+    _login_admin(app, client)
+
+    def export(query=""):
+        r = client.get("/offers/export.xlsx" + query)
+        assert r.status_code == 200
+        wb = openpyxl.load_workbook(io.BytesIO(r.data))
+        out = {}
+        for ws in wb:
+            rows = list(ws.iter_rows(values_only=True))
+            col = rows[0].index("Offer no")
+            out[ws.title] = [row[col] for row in rows[1:]]
+        return out
+
+    assert export() == {"Offers": []}
+    dates = {"1": "20-02-2026", "2": "05-01-2027", "3": "10-01-2026", "4": None, "5": "03-02-2026", "6": "31-12-2025"}
+    with app.app_context():
+        import_excel_offers(io.BytesIO(_book(("All", [
+            _full(n, "Cust " + n, **{"Offer Sent on": d, "Enq Received on": None}) for n, d in dates.items()]))))
+    got = export()
+    assert list(got.items()) == [("Dec-25", ["6"]), ("Jan-26", ["3"]), ("Feb-26", ["1", "5"]), ("Jan-27", ["2"]),
+                                 ("No offer date", ["4"])]
+    assert export("?sort=offer_no&dir=desc")["Feb-26"] == ["5", "1"]       # a sort chosen on screen is kept
+    head = [c.value for c in openpyxl.load_workbook(io.BytesIO(client.get("/offers/export.xlsx").data))["Jan-26"][1]]
+    assert head[:15] == ["Offer no", "Customer", "Enquiry Type", "Region", "Enq Received on", "Offer Sent on",
+                         "Item", "Nos", "Offered Price", "Currency", "Rating", "MOC", "Person", "Status", "Month"]
+    from app.core.excel import _natural
+    assert sorted(["1000A", "1000", "0999", "B2", "99"], key=_natural) == ["99", "0999", "1000", "1000A", "B2"]
+    assert list(export("?_f=1&f_offer_date_from=2026-02-01&f_offer_date_to=2026-02-28")) == ["Feb-26"]
+
+
+def test_contacts_invented_by_older_imports_are_not_linked(app):
+    with app.app_context():
+        for i, (name, mail, marks) in enumerate([
+                ("Amit Verma", "procurement@a.com", None), ("Someone", "x@b.com", "person_name,email"),
+                ("Amit Verma", "amit@c.com", None)], start=1):
+            db.execute("INSERT INTO customers (id, name) VALUES (?, ?)", (i, "Cust %d" % i))
+            db.execute("INSERT INTO customers_contacts (id, customers_id, person_name, email, dummy_fields) VALUES (?,?,?,?,?)",
+                       (i, i, name, mail, marks))
+        import_excel_offers(io.BytesIO(_book(("Jan", [_full(str(i), "Cust %d" % i) for i in (1, 2, 3)]))))
+        assert [_offer(n)["contact_id"] for n in "123"] == [None, None, 3]     # only the genuine contact
+
+
+def test_export_repeats_the_register_as_written(app, client):
+    from datetime import datetime
+    _login_admin(app, client)
+    jan, late = datetime(2026, 1, 5), datetime(2026, 2, 3)
+    rows = [
+        ["1", "Alpha  LTD", "WhatsApp", "Andha Pradesh", jan, jan, "Motor", 2, 1500.5, None, 20777, "Ti", "Gokul MM", None, None],
+        ["2", "ALPHA Ltd", "E-Mail", "Gujarat", jan, late, "Pump+Spare", "Multiple", "Technical", "INR", "OA", "M/NM", None, None, None],
+        ["3", "Beta", "E-mail", "Kerala", jan, None, "Spares", 1, 99, "INR", "B", "NM", "Asha Rao", None, None],
+    ]
+    want = [[("Alpha LTD" if c == "Alpha  LTD" else c) for c in r] for r in rows]
+
+    def export():
+        wb = openpyxl.load_workbook(io.BytesIO(client.get("/offers/export.xlsx").data))
+        return {ws.title: [list(r) for r in ws.iter_rows(min_row=2, values_only=True)] for ws in wb}
+
+    with app.app_context():
+        db.execute("INSERT INTO users (full_name, email, role, active) VALUES ('Gokul M M', 'gokulmm@gmail.com', 'marketing', 1)")
+        import_excel_offers(io.BytesIO(_book(("January", rows))))
+    got = export()
+    assert list(got) == ["Jan-26"]                      # also the undated offer and the one dated in February
+    assert [r[:15] for r in got["Jan-26"]] == want
+    assert [r[15] for r in got["Jan-26"]] == ["LIVE", "Order Acquired", "LIVE"]
+
+    # Values changed in the CRM win over the register's wording; a re-import with blanks keeps them.
+    with app.app_context():
+        db.execute("UPDATE offers SET rating='C', moc='Metallic only', status='Lost', quoted_value=2000 WHERE offer_no='1'")
+    r = export()["Jan-26"][0]
+    assert (r[8], r[10], r[11], r[13], r[2]) == (2000, "C", "M", "Lost", "WhatsApp")
+
+    # Offers imported before register_data existed can be completed without touching anything else.
+    with app.app_context():
+        db.execute("UPDATE offers SET register_data=NULL")
+        before = db.q("SELECT * FROM offers")
+        db.get_db().commit()
+        res = import_excel_offers(io.BytesIO(_book(("January", rows))), record_upload=False, only_register_data=True)
+        assert res["ok"] and res["updated_offers"] == 3
+        after = db.q("SELECT * FROM offers")
+        assert all(r.pop("register_data") for r in after)
+        [r.pop("register_data") for r in before]
+        assert after == before
+    got = export()["Jan-26"]
+    assert [r[:15] for r in got[1:]] == want[1:] and got[0][10] == "C"

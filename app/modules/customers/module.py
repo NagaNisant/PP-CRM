@@ -56,6 +56,8 @@ def resolve_customer(data, user_id, region=None):
             {"name": name, "address": data.get("cust_address"), "region": region}, user_id)
     contact = contacts_child()
     vals = {k: data.get(k) for k in ("person_name", "designation", "mobile", "landline", "email")}
+    if not any(vals.values()):          # imported offer edited before its contact person is known
+        return cid, None
     hit = db.q1('SELECT id FROM customers_contacts WHERE customers_id=? AND (lower(email)=lower(?) OR lower(person_name)=lower(?))',
                 (cid, vals["email"] or "", vals["person_name"] or ""))
     if hit:

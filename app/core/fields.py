@@ -146,6 +146,9 @@ class Quantity(Field):
             return "Multiple"
         return str(value)
 
+    def excel(self, value):
+        return int(value) if str(value or "").isdecimal() else value      # a number, not text
+
     def display(self, value):
         if value in (None, ""):
             return ""

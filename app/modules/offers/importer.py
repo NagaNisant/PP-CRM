@@ -4,15 +4,18 @@ Handles Excel uploads (.xlsx, .xlsm, HTML/XML .xls, .csv) conforming to the Proc
 Auto-creates marketing engineers if they don't exist:
   email: 'name'@gmail.com
   password: '12345678'
-Fills missing / dummy data automatically, preserves 'Multiple' quantities,
-supports idempotent re-uploads (upsert by offer_no), and optimizes bulk imports.
+Never invents data: blank or unrecognised cells stay blank in the CRM and are reported
+back to the user, as are rows that could not be imported (total rows, reused offer numbers).
+Preserves 'Multiple' quantities and supports idempotent re-uploads (upsert by offer_no).
 """
 import csv
+import difflib
 import io
-import random
+import json
 import re
 import uuid
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -24,7 +27,7 @@ from werkzeug.utils import secure_filename
 from app import choices as C
 from app.core import db, uploads
 from app.core.auth import hash_password
-from app.core.util import now_iso, parse_date, split_offer_no, today_iso
+from app.core.util import now_iso, parse_date, split_offer_no
 
 
 EXCEL_ERRORS = {"#REF!", "#N/A", "#VALUE!", "#NAME?", "#DIV/0!", "#NUM!", "#NULL!", "#GETTING_DATA"}
@@ -46,9 +49,63 @@ REGION_SYNONYMS = {
     "international": "International",
 }
 
-DUMMY_NAMES = ["Rajesh Patel", "Amit Verma", "Suresh Kumar", "Sunil Joshi", "Praveen Rao", "V. K. Mehta"]
-DUMMY_DESIGNATIONS = ["Manager - Purchase", "Commercial Head", "DGM - Procurement", "Senior Purchase Officer"]
-DUMMY_PRICES = [85000.0, 175000.0, 320000.0, 680000.0, 1450000.0, 2600000.0]
+DEFAULT_CURRENCY = "INR"     # used when the currency cell is blank (marked purple)
+DEFAULT_STATUS = "LIVE"
+
+# Contact names older imports made up, always with a procurement@<company>.com address.
+# The earliest ones were not marked in dummy_fields, so they are recognised by this pair.
+OLD_INVENTED_CONTACTS = ("Rajesh Patel", "Amit Verma", "Suresh Kumar", "Sunil Joshi", "Praveen Rao", "V. K. Mehta")
+
+# field -> label used in the import report
+FIELD_LABELS = {
+    "offer_date": "Offer date", "enquiry_date": "Enquiry date", "region": "Region",
+    "enquiry_mode": "Enquiry mode", "item_type": "Item", "moc": "MOC", "quantity": "Quantity",
+    "quoted_value": "Price", "currency": "Currency", "rating": "Rating", "status": "Status",
+    "assigned_engineer_id": "Person",
+}
+
+
+class _Row(list):
+    """A spreadsheet row that remembers where it came from, e.g. "February, row 37"."""
+    where = ""
+    sheet = ""
+
+    @classmethod
+    def at(cls, cells, where, sheet=""):
+        row = cls(cells)
+        row.where, row.sheet = where, sheet
+        return row
+
+
+_MONTH_TITLE = re.compile(r"^\W*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\W*(\d{4}|\d{2})?\W*$", re.I)
+
+
+def _sheet_months(rows, date_col):
+    """{sheet title: "2026-01"} for sheets named after a month ("January", "Jan-26").
+    Without a year in the title, the most common offer-date year on that sheet is used."""
+    years = {}
+    for row in rows:
+        d = parse_excel_date(row[date_col]) if date_col is not None and date_col < len(row) else None
+        years.setdefault(row.sheet, Counter()).update([d[:4]] if d else [])
+    out = {}
+    for sheet, count in years.items():
+        m = _MONTH_TITLE.match(sheet or "")
+        if not m:
+            continue
+        year = m.group(2) or (count.most_common(1)[0][0] if count else None)
+        if year:
+            month = "jan feb mar apr may jun jul aug sep oct nov dec".split().index(m.group(1).lower()) + 1
+            out[sheet] = "%04d-%02d" % (int(year) + (2000 if len(year) == 2 else 0), month)
+    return out
+
+
+def _as_written(val):
+    """A register cell in a form that can be stored as JSON."""
+    if isinstance(val, (datetime, date)):
+        return val.strftime("%Y-%m-%d")
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    return val if val is None or isinstance(val, (int, float)) else " ".join(str(val).split())
 
 
 def _clean_cell(val):
@@ -63,24 +120,24 @@ def _clean_cell(val):
     return val
 
 
+# Each normalizer returns the CRM value, or None when the cell is blank or not recognised.
 def normalize_region(val):
     val = _clean_cell(val)
     if not val:
-        return random.choice(C.REGIONS)
-    s = str(val).strip().lower()
+        return None
+    s = " ".join(str(val).split()).lower()
     for syn, canonical in REGION_SYNONYMS.items():
-        if syn in s or s in syn:
+        if syn in s:
             return canonical
-    for reg in C.REGIONS:
-        if reg.lower() in s:
-            return reg
-    return random.choice(C.REGIONS)
+    # Spelling slips such as "Andha Pradesh" or "Noth East"
+    close = difflib.get_close_matches(s, REGION_SYNONYMS, n=1, cutoff=0.92)
+    return REGION_SYNONYMS[close[0]] if close else None
 
 
 def normalize_moc(val):
     val = _clean_cell(val)
     if not val:
-        return random.choice(C.MOC)
+        return None
     s = str(val).strip().upper()
     if s in ("M", "METALLIC", "METALLIC ONLY"):
         return "Metallic only"
@@ -88,27 +145,27 @@ def normalize_moc(val):
         return "Non-Metallic only"
     if "M/NM" in s or "NM/M" in s or "BOTH" in s:
         return "Both Metallic and Non-Metallic"
-    return random.choice(C.MOC)
+    return None
 
 
 def normalize_item_type(val):
     val = _clean_cell(val)
     if not val:
-        return random.choice(C.ITEM_TYPES)
+        return None
     s = str(val).strip().lower()
-    if "pump+spare" in s or "pump + spare" in s or "both" in s or ("pump" in s and "spare" in s):
+    if "both" in s or ("pump" in s and "spare" in s):
         return "Both"
     if "pump" in s:
         return "Pump"
     if "spare" in s:
         return "Spare"
-    return random.choice(C.ITEM_TYPES)
+    return None
 
 
 def normalize_enquiry_mode(val):
     val = _clean_cell(val)
     if not val:
-        return random.choice(C.ENQUIRY_MODES)
+        return None
     s = str(val).strip().lower()
     if "mail" in s:
         return "Email"
@@ -122,19 +179,19 @@ def normalize_enquiry_mode(val):
         return "Visit"
     if "portal" in s:
         return "Portal"
-    return random.choice(C.ENQUIRY_MODES)
+    return None
 
 
 def normalize_rating(val):
     val = _clean_cell(val)
     if not val:
-        return random.choice(C.RATINGS)
+        return None
     s = str(val).strip().upper()
-    if s in ("A", "B", "C", "D"):
+    if s in C.RATINGS:
         return s
     if s == "OA":
         return "A"
-    return random.choice(C.RATINGS)
+    return None
 
 
 def normalize_status(val, rating=None):
@@ -143,7 +200,7 @@ def normalize_status(val, rating=None):
         return "Order Acquired"
     val = _clean_cell(val)
     if not val:
-        return "LIVE"
+        return None
     s = str(val).strip()
     if s.upper() in ("OA", "ORDER ACQUIRED"):
         return "Order Acquired"
@@ -152,7 +209,7 @@ def normalize_status(val, rating=None):
     for st in C.OFFER_STATUSES:
         if st.lower() == s.lower():
             return st
-    return "LIVE"
+    return None
 
 
 def parse_excel_date(val):
@@ -183,57 +240,37 @@ def parse_excel_date(val):
     return None
 
 
+def _is_technical(val):
+    """'Technical' in the price / rating column = technical offer, no price quoted yet."""
+    return str(val or "").strip().lower() == "technical"
+
+
 def parse_excel_money(val):
     val = _clean_cell(val)
-    if val is None or val == "":
-        return round(random.choice(DUMMY_PRICES), 2)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return max(0.0, round(float(val), 2))
-    s = str(val).strip()
-    if s.lower() == "technical":
-        return round(random.choice(DUMMY_PRICES), 2)
-    s = re.sub(r"(?:INR|Rs\.?|USD|EUR|GBP|AED|₹|\$|€|£|/-)", "", s, flags=re.IGNORECASE)
-    s = s.replace(",", "").strip()
-    try:
-        f = float(s)
-        return max(0.0, round(f, 2))
-    except ValueError:
-        return round(random.choice(DUMMY_PRICES), 2)
+    if val is None:
+        return None
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        s = re.sub(r"(?:INR|Rs\.?|USD|EUR|GBP|AED|₹|\$|€|£|/-)", "", str(val), flags=re.IGNORECASE)
+        try:
+            val = float(s.replace(",", "").strip())
+        except ValueError:
+            return None
+    return round(float(val), 2) if 0 <= val < float("inf") else None
 
 
 def parse_excel_quantity(val):
     val = _clean_cell(val)
-    if val is None or val == "":
-        return random.randint(2, 6)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return max(1, int(val))
-    s = str(val).strip().lower()
-    if s in ("multiple", "mult", "many", "all", "various"):
-        return "Multiple"
-    try:
-        q = int(float(s.replace(",", "")))
-        return max(1, q)
-    except ValueError:
-        return random.randint(2, 6)
-
-
-def ensure_dummy_offer_pdf():
-    """Ensure a valid placeholder PDF exists in UPLOAD_DIR/offers/placeholder_offer.pdf."""
-    upload_dir = Path(current_app.config["UPLOAD_DIR"])
-    offers_dir = upload_dir / "offers"
-    offers_dir.mkdir(parents=True, exist_ok=True)
-    target = offers_dir / "placeholder_offer.pdf"
-    if not target.exists():
-        pdf_bytes = (
-            b"%PDF-1.4\n"
-            b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-            b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
-            b"3 0 obj<</Type/Page/MediaBox[0 0 612 792]/Parent 2 0 R/Resources<<>>>>endobj\n"
-            b"xref\n0 4\n0000000000 65535 f\n0000000010 00000 n\n0000000053 00000 n\n0000000102 00000 n\n"
-            b"trailer<</Size 4/Root 1 0 R>>\nstartxref\n178\n%%EOF\n"
-        )
-        target.write_bytes(pdf_bytes)
-    return "offers/placeholder_offer.pdf"
+    if val is None:
+        return None
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        s = str(val).strip().lower()
+        if s in ("mult", "many", "all", "various") or difflib.get_close_matches(s, ["multiple"], cutoff=0.85):
+            return "Multiple"
+        try:
+            val = float(s.replace(",", ""))
+        except ValueError:
+            return None
+    return int(val) if 1 <= val < float("inf") else None
 
 
 def find_or_create_marketing_user(person_name, region=None, _cache=None, _pw_hash=None):
@@ -252,11 +289,8 @@ def find_or_create_marketing_user(person_name, region=None, _cache=None, _pw_has
         }
 
     cleaned = _clean_cell(person_name)
-    if not cleaned:
-        existing = db.q1("SELECT id, full_name, email FROM users WHERE role='marketing' AND active=1 LIMIT 1")
-        if existing:
-            return existing["id"], False, existing["email"], existing["full_name"]
-        cleaned = "Marketing Engineer"
+    if not cleaned or not re.search(r"[^\W_]", str(cleaned)):
+        return None, False, None, None      # nobody named -> leave the offer unassigned
 
     name = " ".join(str(cleaned).split())
     name_key = name.lower()
@@ -264,7 +298,7 @@ def find_or_create_marketing_user(person_name, region=None, _cache=None, _pw_has
         u = _cache["by_name"][name_key]
         return u["id"], False, u["email"], u["full_name"]
 
-    clean_slug = re.sub(r"[^a-zA-Z0-9]", "", name).lower() or f"engineer{random.randint(100, 999)}"
+    clean_slug = re.sub(r"[^a-zA-Z0-9]", "", name).lower() or f"engineer{len(_cache['by_email']) + 1}"
     email = f"{clean_slug}@gmail.com"
     if email in _cache["by_email"]:
         u = _cache["by_email"][email]
@@ -279,13 +313,12 @@ def find_or_create_marketing_user(person_name, region=None, _cache=None, _pw_has
 
     pw_hash = _pw_hash or hash_password("12345678")
     now = now_iso()
-    mobile = f"98{random.randint(10000000, 99999999)}"
     reg_val = region or ""
 
     cur = db.execute(
         "INSERT INTO users (full_name, email, role, phone, regions, active, password_hash, created_at, updated_at) "
-        "VALUES (?, ?, 'marketing', ?, ?, 1, ?, ?, ?)",
-        (name, candidate_email, mobile, reg_val, pw_hash, now, now)
+        "VALUES (?, ?, 'marketing', NULL, ?, 1, ?, ?, ?)",
+        (name, candidate_email, reg_val, pw_hash, now, now)
     )
     uid = cur.lastrowid
     u_rec = {"id": uid, "full_name": name, "email": candidate_email}
@@ -367,7 +400,7 @@ def _find_header_and_rows(raw_rows):
     buffer = []
     for r in raw_rows:
         if r and any(_clean_cell(c) is not None for c in r):
-            buffer.append(list(r))
+            buffer.append(r)
             if len(buffer) >= 10:
                 break
 
@@ -500,7 +533,8 @@ def _read_tabular_rows(file_or_path, filename=None):
             # summaries, instructions - are skipped rather than imported as junk.
             seen_data = False
             for ws in wb.worksheets:
-                non_empty = (r for r in ws.iter_rows(values_only=True)
+                non_empty = (_Row.at(r, f"{ws.title}, row {n}", ws.title)
+                             for n, r in enumerate(ws.iter_rows(values_only=True), start=1)
                              if r and any(_clean_cell(c) is not None for c in r))
                 try:
                     first = next(non_empty)
@@ -567,41 +601,20 @@ def _read_tabular_rows(file_or_path, filename=None):
     raise ValueError("Unsupported or corrupted Excel file. Please upload a valid .xlsx, .xlsm, or .csv file.")
 
 
-def _resolve_customer_cached(cust_name, cust_address, region, current_user_id, cust_cache, name_is_dummy=False):
-    """Fast cached customer + contact resolution to avoid duplicate contacts on bulk/re-uploads.
+def _resolve_customer_cached(cust_name, region, current_user_id, cust_cache):
+    """Find-or-create the customer by name. Returns (customer_id, contact_id or None).
 
-    The customer address and the whole contact person are always fabricated here
-    (the offers Excel format carries no address or contact columns), so those
-    fields are recorded in dummy_fields and shown in purple until a user edits them.
-    """
+    The register has no address or contact columns, so those stay empty until a user adds them."""
     key = cust_name.lower()
-    if key in cust_cache:
-        cid, contact_id = cust_cache[key]
-        return cid, contact_id
-
-    ts = now_iso()
-    cust_dummy = ["address"] + (["name"] if name_is_dummy else [])
-    cur = db.execute(
-        "INSERT INTO customers (name, address, region, dummy_fields, created_at, created_by, updated_at, updated_by) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (cust_name, cust_address, region, ",".join(cust_dummy), ts, current_user_id, ts, current_user_id)
-    )
-    cid = cur.lastrowid
-
-    clean_company = re.sub(r"[^a-zA-Z0-9]", "", cust_name).lower()[:12] or "company"
-    contact_person = random.choice(DUMMY_NAMES)
-    designation = random.choice(DUMMY_DESIGNATIONS)
-    mobile = f"98{random.randint(10000000, 99999999)}"
-    cust_email = f"procurement@{clean_company}.com"
-
-    ccur = db.execute(
-        "INSERT INTO customers_contacts (customers_id, person_name, designation, mobile, landline, email, dummy_fields) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (cid, contact_person, designation, mobile, "", cust_email, "person_name,designation,mobile,email")
-    )
-    contact_id = ccur.lastrowid
-    cust_cache[key] = (cid, contact_id)
-    return cid, contact_id
+    if key not in cust_cache:
+        ts = now_iso()
+        cur = db.execute(
+            "INSERT INTO customers (name, region, created_at, created_by, updated_at, updated_by) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (cust_name, region, ts, current_user_id, ts, current_user_id)
+        )
+        cust_cache[key] = (cur.lastrowid, None)
+    return cust_cache[key]
 
 
 def _save_uploaded_excel_bytes(raw_bytes, orig_filename):
@@ -683,9 +696,11 @@ def delete_excel_upload(upload_id):
     return {"filename": row["filename"], "deleted_offers": deleted_offers}
 
 
-def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_upload=True):
+def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_upload=True, only_register_data=False):
     """
     Imports or updates offers from an Excel / CSV file.
+    only_register_data: change nothing except offers.register_data (the register's own
+    wording, used by the Excel download) of offers that already exist.
     Returns a dict with statistics and details of the operation.
     """
     close_fn = lambda: None
@@ -697,12 +712,21 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_u
         return {"ok": False, "error": f"Could not read file: {e}"}
 
     try:
-        header_row, rows_iter = _find_header_and_rows(raw_rows)
+        header_row, rows_iter = _find_header_and_rows(
+            r if isinstance(r, _Row) else _Row.at(r, f"row {n}") for n, r in enumerate(raw_rows, start=1))
         if not header_row:
             return {"ok": False, "error": "Empty workbook"}
 
         mapping = map_columns(header_row)
-        dummy_pdf = ensure_dummy_offer_pdf()
+        rows = list(rows_iter)      # finish the slow file read before locking the database
+        sheet_months = _sheet_months(rows, mapping.get("offer_sent_on"))
+        pw_hash = hash_password("12345678")
+
+        # Take the write lock BEFORE looking up existing offers. Two uploads running at the
+        # same time then queue up, and the second one updates instead of creating duplicates.
+        conn = db.get_db()
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
 
         # Preload caches for O(1) lookups during bulk uploads and duplicate detection
         u_rows = db.q("SELECT id, full_name, email FROM users")
@@ -711,35 +735,24 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_u
             "by_email": {(r["email"] or "").strip().lower(): r for r in u_rows if r.get("email")},
         }
 
+        # Contacts invented by an older import are not used for offers.
         c_rows = db.q(
-            "SELECT c.id, c.name, "
-            "(SELECT k.id FROM customers_contacts k WHERE k.customers_id = c.id ORDER BY k.id LIMIT 1) AS contact_id "
-            "FROM customers c"
+            "SELECT c.id, c.name, (SELECT k.id FROM customers_contacts k WHERE k.customers_id = c.id "
+            "AND ',' || COALESCE(k.dummy_fields, '') || ',' NOT LIKE '%%,person_name,%%' "
+            "AND NOT (k.person_name IN (%s) AND COALESCE(k.email, '') LIKE 'procurement@%%') "
+            "ORDER BY k.id LIMIT 1) AS contact_id FROM customers c" % ",".join("?" * len(OLD_INVENTED_CONTACTS)),
+            OLD_INVENTED_CONTACTS
         )
         cust_cache = {}
         for r in c_rows:
             cname = " ".join((r["name"] or "").split()).lower()
             if cname:
-                contact_id = r["contact_id"]
-                if not contact_id:
-                    clean_company = re.sub(r"[^a-zA-Z0-9]", "", cname)[:12] or "company"
-                    ccur = db.execute(
-                        "INSERT INTO customers_contacts (customers_id, person_name, designation, mobile, landline, email, dummy_fields) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (r["id"], random.choice(DUMMY_NAMES), random.choice(DUMMY_DESIGNATIONS),
-                         f"98{random.randint(10000000, 99999999)}", "", f"procurement@{clean_company}.com",
-                         "person_name,designation,mobile,email")
-                    )
-                    contact_id = ccur.lastrowid
-                cust_cache[cname] = (r["id"], contact_id)
+                cust_cache[cname] = (r["id"], r["contact_id"])
 
-        o_rows = db.q("SELECT id, offer_no, base_no, enquiry_no, next_followup_date, dummy_fields FROM offers")
         offer_cache = {}
-        for r in o_rows:
+        for r in db.q("SELECT * FROM offers ORDER BY is_latest, id"):
             if r.get("offer_no"):
                 offer_cache[str(r["offer_no"]).strip().lower()] = r
-
-        pw_hash = hash_password("12345678")
 
         stats = {
             "total_rows": 0,
@@ -748,13 +761,16 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_u
             "created_users": [],
             "customers_touched": set(),
             "skipped_rows": 0,
+            "not_imported": [],        # rows left out: where / offer_no / customer / reason
+            "warnings": [],            # imported, but something needs checking: where / offer_no / customer / issues
+            "blank_fields": Counter(), # field label -> imported rows where it was left blank
             "errors": [],
         }
         touched_offer_ids = []
+        seen_in_file = {}              # offer no -> (customer key, where)
 
-        auto_seq = 1
-        for row_idx, row in enumerate(rows_iter, start=2):
-            if not row or all(_clean_cell(cell) is None for cell in row):
+        for row in rows:
+            if all(_clean_cell(cell) is None for cell in row):
                 stats["skipped_rows"] += 1
                 continue
 
@@ -764,165 +780,151 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_u
                     return _clean_cell(row[idx])
                 return None
 
-            dummy = []   # field names auto-filled for this offer -> shown purple
+            # 1. Offer number & customer: without both it is not an offer
+            raw_offer, raw_cust = get_val("offer"), get_val("customer")
+            offer_no = "" if raw_offer is None else str(raw_offer).strip()
+            if offer_no.endswith(".0") and offer_no[:-2].isdigit():
+                offer_no = offer_no[:-2]
+            cust_name = " ".join(str(raw_cust or "").split())
 
-            # 1. Offer number
-            raw_offer = get_val("offer")
-            if raw_offer is None:
-                dummy.append("offer_no")
-                while True:
-                    candidate = f"OFF-{10000 + auto_seq}"
-                    auto_seq += 1
-                    if candidate.lower() not in offer_cache:
-                        offer_no = candidate
-                        break
-            else:
-                if isinstance(raw_offer, float) and raw_offer.is_integer():
-                    offer_no = str(int(raw_offer))
-                else:
-                    offer_no = str(raw_offer).strip()
-                    if offer_no.endswith(".0") and offer_no[:-2].isdigit():
-                        offer_no = offer_no[:-2]
+            def leave_out(reason):
+                stats["not_imported"].append(
+                    {"where": row.where, "offer_no": offer_no, "customer": cust_name, "reason": reason})
+
+            if not offer_no and not cust_name:
+                leave_out("No offer number or customer - looks like a total row")
+                continue
+            if not offer_no:
+                leave_out("Offer number is missing")
+                continue
+            if not cust_name:
+                leave_out("Customer is missing")
+                continue
+
+            issues = []
+            offer_key, cust_key = offer_no.lower(), cust_name.lower()
+            if offer_key in seen_in_file:
+                first_cust, first_where = seen_in_file[offer_key]
+                if first_cust != cust_key:
+                    leave_out(f"Offer number already used for another customer at {first_where}")
+                    continue
+                issues.append(f"Offer number repeated (also at {first_where}); this later row updated it")
+            seen_in_file.setdefault(offer_key, (cust_key, row.where))
 
             base_no, revision = split_offer_no(offer_no)
             if not base_no:
-                base_no = offer_no
-                revision = ""
+                base_no, revision = offer_no, ""
 
-            # 2. Region
-            region = normalize_region(get_val("region"))
+            # 2. Convert the cells. None = blank or not recognised, never a guess.
+            raw = {
+                "region": get_val("region"), "offer_date": get_val("offer_sent_on"),
+                "enquiry_date": get_val("enq_received"), "enquiry_mode": get_val("enquiry_type"),
+                "item_type": get_val("item"), "moc": get_val("moc"), "quantity": get_val("nos"),
+                "quoted_value": get_val("offered_price"), "currency": get_val("currency"),
+                "rating": get_val("rating"), "status": get_val("status"),
+            }
+            currency = str(raw["currency"] or "").strip().upper()
+            vals = {
+                "region": normalize_region(raw["region"]),
+                "offer_date": parse_excel_date(raw["offer_date"]),
+                "enquiry_date": parse_excel_date(raw["enquiry_date"]),
+                "enquiry_mode": normalize_enquiry_mode(raw["enquiry_mode"]),
+                "item_type": normalize_item_type(raw["item_type"]),
+                "moc": normalize_moc(raw["moc"]),
+                "quantity": parse_excel_quantity(raw["quantity"]),
+                "quoted_value": parse_excel_money(raw["quoted_value"]),
+                "currency": currency if currency in C.CURRENCIES else None,
+                "rating": normalize_rating(raw["rating"]),
+                "status": normalize_status(raw["status"], raw["rating"]),
+            }
+            for f, v in raw.items():
+                if v is None or vals[f] is not None or (f in ("quoted_value", "rating") and _is_technical(v)):
+                    continue
+                issues.append(f"{FIELD_LABELS[f]} not recognised: {v}")
+            if vals["offer_date"] and vals["enquiry_date"] and vals["offer_date"] < vals["enquiry_date"]:
+                issues.append("Offer date is before the enquiry date")
 
-            # 3. Customer & Contact (cached)
-            raw_cust = get_val("customer")
-            if raw_cust is not None:
-                cust_name = " ".join(str(raw_cust).split())
-            else:
-                cust_name = f"Customer {random.randint(100, 999)} Pvt Ltd"
-            cust_address = f"Plot No. {random.randint(10, 500)}, Industrial Estate, Phase {random.randint(1, 4)}, {region}"
+            # What the register says, next to what it was converted to. The Excel download
+            # shows the register's wording for as long as the CRM value is still the converted one.
+            as_written = {f: _as_written(v) for f, v in raw.items()}
+            as_written.update(customer_id=cust_name, assigned_engineer_id=_as_written(get_val("person")),
+                              month=_as_written(get_val("month")))
+            converted = dict(vals, status=vals["status"] or DEFAULT_STATUS,
+                             currency=vals["currency"] or DEFAULT_CURRENCY)
+
+            if only_register_data:
+                existing = offer_cache.get(offer_key)
+                if existing:
+                    eng = user_cache["by_name"].get(str(as_written["assigned_engineer_id"] or "").lower())
+                    slug = re.sub(r"[^a-z0-9]", "", str(as_written["assigned_engineer_id"] or "").lower())
+                    eng = eng or user_cache["by_email"].get(slug + "@gmail.com")
+                    converted["assigned_engineer_id"] = eng["id"] if eng else None
+                    db.execute("UPDATE offers SET register_data=? WHERE id=?", (json.dumps(
+                        {"month": sheet_months.get(row.sheet), "written": as_written, "converted": converted},
+                        ensure_ascii=False), existing["id"]))
+                    stats["updated_offers"] += 1
+                continue
+
+            # 3. Customer & marketing engineer (cached)
             customer_id, contact_id = _resolve_customer_cached(
-                cust_name, cust_address, region, current_user_id, cust_cache,
-                name_is_dummy=(raw_cust is None))
-            stats["customers_touched"].add(cust_name.lower())
-
-            # 4. Dates
-            raw_offer_date = get_val("offer_sent_on")
-            raw_enq_date = get_val("enq_received")
-            offer_date = parse_excel_date(raw_offer_date)
-            enquiry_date = parse_excel_date(raw_enq_date)
-            if offer_date is None:
-                dummy.append("offer_date")
-            if enquiry_date is None:
-                dummy.append("enquiry_date")
-
-            if not offer_date and not enquiry_date:
-                offer_date = today_iso()
-                enquiry_date = (date.today() - timedelta(days=random.randint(1, 5))).isoformat()
-            elif not offer_date:
-                offer_date = enquiry_date
-            elif not enquiry_date:
-                try:
-                    enquiry_date = (datetime.strptime(offer_date, "%Y-%m-%d").date() - timedelta(days=random.randint(1, 4))).isoformat()
-                except Exception:
-                    enquiry_date = offer_date
-
-            if offer_date < enquiry_date:
-                offer_date = enquiry_date
-
-            # 5. Enquiry details
-            enquiry_mode = normalize_enquiry_mode(get_val("enquiry_type"))
-            raw_enq_no = get_val("enquiry_no")
-
-            # 6. Scope & Price
-            item_type = normalize_item_type(get_val("item"))
-            moc = normalize_moc(get_val("moc"))
-            raw_nos = get_val("nos")
-            raw_price = get_val("offered_price")
-            quantity = parse_excel_quantity(raw_nos)
-            quoted_value = parse_excel_money(raw_price)
-            if raw_nos is None or str(raw_nos).strip() == "":
-                dummy.append("quantity")
-            if raw_price is None or str(raw_price).strip() == "" or str(raw_price).strip().lower() == "technical":
-                dummy.append("quoted_value")
-            raw_curr = get_val("currency")
-            currency = str(raw_curr or "INR").strip().upper()
-            if currency not in C.CURRENCIES:
-                currency = "INR"
-            if not raw_curr or str(raw_curr).strip().upper() not in C.CURRENCIES:
-                dummy.append("currency")
-
-            # 7. Rating & Status
-            raw_rating = get_val("rating")
-            rating = normalize_rating(raw_rating)
-            status = normalize_status(get_val("status"), raw_rating)
-
-            # 8. Person / Marketing Engineer (cached)
-            raw_person = get_val("person")
+                cust_name, vals["region"], current_user_id, cust_cache)
+            stats["customers_touched"].add(cust_key)
             eng_id, created_user, u_email, u_name = find_or_create_marketing_user(
-                raw_person, region, _cache=user_cache, _pw_hash=pw_hash
+                get_val("person"), vals["region"], _cache=user_cache, _pw_hash=pw_hash
             )
-            if created_user and not any(u["email"] == u_email for u in stats["created_users"]):
+            if created_user:
                 stats["created_users"].append({"name": u_name, "email": u_email, "role": "marketing"})
+            vals["assigned_engineer_id"] = converted["assigned_engineer_id"] = eng_id
+            raw_enq_no = get_val("enquiry_no")
+            vals["enquiry_no"] = str(raw_enq_no).strip() if raw_enq_no is not None else None
 
             ts = now_iso()
-            offer_key = offer_no.lower()
             existing = offer_cache.get(offer_key)
-
-            if not raw_enq_no:
-                dummy.append("enquiry_no")
-
             if existing:
-                enquiry_no = str(raw_enq_no).strip() if raw_enq_no else (existing.get("enquiry_no") or f"RFQ-{random.randint(1000, 9999)}")
-                # Preserve any marks on fields this update does not write (offer_pdf,
-                # next_followup_date), drop the ones for columns being refreshed, then
-                # add the freshly-detected ones for this row.
-                prev = [x for x in (existing.get("dummy_fields") or "").split(",") if x]
-                written = {"offer_no", "offer_date", "enquiry_date", "quantity", "quoted_value", "currency", "enquiry_no"}
-                merged = [x for x in prev if x not in written] + dummy
-                dummy_fields = ",".join(dict.fromkeys(merged))
-                db.execute(
-                    "UPDATE offers SET customer_id=?, contact_id=?, offer_date=?, region=?, enquiry_no=?, "
-                    "enquiry_date=?, enquiry_mode=?, item_type=?, moc=?, quantity=?, quoted_value=?, currency=?, "
-                    "assigned_engineer_id=?, rating=?, status=?, dummy_fields=?, updated_at=?, updated_by=? WHERE id=?",
-                    (
-                        customer_id, contact_id, offer_date, region, enquiry_no,
-                        enquiry_date, enquiry_mode, item_type, moc, quantity, quoted_value, currency,
-                        eng_id, rating, status, dummy_fields, ts, current_user_id, existing["id"]
-                    )
-                )
-                existing["enquiry_no"] = enquiry_no
-                existing["dummy_fields"] = dummy_fields
-                touched_offer_ids.append(existing["id"])
+                # A blank cell never wipes what is in the CRM - except values an older
+                # import invented (listed in dummy_fields), which are cleared.
+                invented = {x for x in (existing.get("dummy_fields") or "").split(",") if x}
+                new = {f: v for f, v in vals.items() if v is not None or f in invented}
+                for f in ("next_followup_date", "offer_pdf"):
+                    if f in invented:
+                        new[f] = None
+                new["customer_id"] = customer_id
+                if existing["customer_id"] != customer_id or not existing["contact_id"]:
+                    new["contact_id"] = contact_id
+            else:
+                invented = set()
+                new = dict(vals, customer_id=customer_id, contact_id=contact_id, offer_no=offer_no,
+                           base_no=base_no, revision=revision, is_latest=1,
+                           status=vals["status"] or DEFAULT_STATUS, created_at=ts, created_by=current_user_id)
+            marks = invented - set(new)
+            if "currency" in new and new["currency"] is None:
+                new["currency"] = DEFAULT_CURRENCY
+                marks.add("currency")
+            new["register_data"] = json.dumps(
+                {"month": sheet_months.get(row.sheet), "written": as_written, "converted": converted}, ensure_ascii=False)
+            new.update(dummy_fields=",".join(sorted(marks)), updated_at=ts, updated_by=current_user_id)
+
+            # Column names below come from this function, never from the file.
+            if existing:
+                db.execute("UPDATE offers SET %s WHERE id=?" % ", ".join(f"{k}=?" for k in new),
+                           [*new.values(), existing["id"]])
+                existing.update(new)
+                saved = existing
                 stats["updated_offers"] += 1
             else:
-                enquiry_no = str(raw_enq_no).strip() if raw_enq_no else f"RFQ-{random.randint(1000, 9999)}"
-                next_followup = (date.today() + timedelta(days=random.randint(7, 21))).isoformat()
-                # next_followup_date and the placeholder offer_pdf are always fabricated
-                dummy_fields = ",".join(dict.fromkeys(dummy + ["next_followup_date", "offer_pdf"]))
-                cur = db.execute(
-                    "INSERT INTO offers (customer_id, contact_id, offer_no, base_no, revision, offer_date, region, "
-                    "enquiry_no, enquiry_date, enquiry_mode, item_type, moc, quantity, quoted_value, currency, "
-                    "offer_pdf, assigned_engineer_id, rating, status, next_followup_date, dummy_fields, is_latest, "
-                    "created_at, created_by, updated_at, updated_by) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
-                    (
-                        customer_id, contact_id, offer_no, base_no, revision, offer_date, region,
-                        enquiry_no, enquiry_date, enquiry_mode, item_type, moc, quantity, quoted_value, currency,
-                        dummy_pdf, eng_id, rating, status, next_followup, dummy_fields, ts, current_user_id, ts, current_user_id
-                    )
-                )
-                new_id = cur.lastrowid
-                db.execute("UPDATE offers SET is_latest=0 WHERE base_no=? AND id != ?", (base_no, new_id))
-                offer_cache[offer_key] = {
-                    "id": new_id,
-                    "offer_no": offer_no,
-                    "base_no": base_no,
-                    "enquiry_no": enquiry_no,
-                    "next_followup_date": next_followup,
-                    "dummy_fields": dummy_fields,
-                }
-                touched_offer_ids.append(new_id)
+                cur = db.execute("INSERT INTO offers (%s) VALUES (%s)" % (", ".join(new), ", ".join("?" * len(new))),
+                                 list(new.values()))
+                saved = offer_cache[offer_key] = dict(new, id=cur.lastrowid)
+                db.execute("UPDATE offers SET is_latest=0 WHERE base_no=? AND id != ?", (base_no, saved["id"]))
                 stats["created_offers"] += 1
+            touched_offer_ids.append(saved["id"])
 
+            for f, label in FIELD_LABELS.items():
+                if saved.get(f) in (None, ""):
+                    stats["blank_fields"][label] += 1
+            if issues:
+                stats["warnings"].append(
+                    {"where": row.where, "offer_no": offer_no, "customer": cust_name, "issues": issues})
             stats["total_rows"] += 1
 
         if record_upload and stats["total_rows"] > 0:
@@ -942,6 +944,7 @@ def import_excel_offers(file_or_path, current_user_id=1, filename=None, record_u
             stats["upload_id"] = upload_id
 
         db.get_db().commit()
+        stats["blank_fields"] = dict(stats["blank_fields"].most_common())
         stats["customers_count"] = len(stats["customers_touched"])
         del stats["customers_touched"]
         stats["ok"] = True
